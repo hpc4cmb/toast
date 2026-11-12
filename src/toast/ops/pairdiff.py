@@ -96,11 +96,6 @@ class PairDifference(Operator):
         help="Observation key containing the noise model",
     )
 
-    keep_dets_frac = Float(
-        0.1,
-        help="If less than this fraction of detectors are good, cut the observation",
-    )
-
     purge = Bool(False, help="Remove inputs after pairdifferencing")
 
     in_place = Bool(False, help="Modify the data object in-place.  Implies purge=True.")
@@ -143,7 +138,7 @@ class PairDifference(Operator):
     @function_timer
     def _get_detector_pairs(self, obs):
         log = Logger.get()
-        
+
         fp = obs.telescope.focalplane
         for fpkey in self.fpkeys:
             if fpkey not in fp.properties:
@@ -167,7 +162,7 @@ class PairDifference(Operator):
             else:
                 msg = f"Too many detectors matching {full_key}"
                 raise RuntimeError(msg)
-                
+
         # Discard sets that have only one detector.  Raise error if
         # there are more than two in a set
 
@@ -288,18 +283,6 @@ class PairDifference(Operator):
                     pairdiff_dets.append(f"{prefix}_{det_pair}")
 
             self._pairdiff_shared_data(temp_ob, pairdiff_ob)
-
-            local_pairdiff_dets = pairdiff_ob.detdata.detectors
-            for det_data in self.det_data.split(";"):
-                exists_data = pairdiff_ob.detdata.ensure(
-                    det_data,
-                    detectors=local_pairdiff_dets,
-                    dtype=np.float64,
-                    create_units=temp_ob.detdata[det_data].units,
-                )
-            exists_flags = pairdiff_ob.detdata.ensure(
-                self.det_flags, detectors=local_pairdiff_dets, dtype=np.uint8
-            )
 
             self._pairdiff_flags(temp_ob, pairdiff_ob, local_pairs)
             self._pairdiff_signal(data, temp_ob, pairdiff_ob, local_pairs)
@@ -449,6 +432,18 @@ class PairDifference(Operator):
     def _pairdiff_signal(self, data, obs, pairdiff_obs, detector_pairs):
         """Pairdifference signal TOD"""
 
+        if self.det_data is None:
+            return
+
+        local_pairdiff_dets = pairdiff_obs.detdata.detectors
+        for det_data in self.det_data.split(";"):
+            exists_data = pairdiff_obs.detdata.ensure(
+                det_data,
+                detectors=local_pairdiff_dets,
+                dtype=np.float64,
+                create_units=obs.detdata[det_data].units,
+            )
+
         for det_pair, (det1, det2) in detector_pairs.items():
             for flavor in self.det_data.split(";"):
                 signal1 = obs.detdata[flavor][det1]
@@ -470,26 +465,39 @@ class PairDifference(Operator):
     def _pairdiff_flags(self, obs, pairdiff_obs, detector_pairs):
         """Pairdiff flags"""
 
-        shared_flags = obs.shared[self.shared_flags].data
-        pairdiff_obs.shared[self.shared_flags].set(
-            shared_flags, offset=(0,), fromrank=0
-        )
+        # Shared sample flags
+
+        if self.shared_flags is not None:
+            shared_flags = obs.shared[self.shared_flags].data
+            pairdiff_obs.shared[self.shared_flags].set(
+                shared_flags, offset=(0,), fromrank=0
+            )
+
+        # per detector flags
 
         input_det_flags = obs.local_detector_flags
         output_det_flags = dict()
-
         for det_pair, (det1, det2) in detector_pairs.items():
-            # per-sample flags
-            flags1 = obs.detdata[self.det_flags][det1]
-            flags2 = obs.detdata[self.det_flags][det2]
-            flags = flags1 | flags2
-            # per detector flags
             det_flag = input_det_flags[det1] | input_det_flags[det2]
             for prefix in self.prefixes:
                 pairdiff_det = f"{prefix}_{det_pair}"
-                pairdiff_obs.detdata[self.det_flags][pairdiff_det] = flags
                 output_det_flags[pairdiff_det] = det_flag
         pairdiff_obs.update_local_detector_flags(output_det_flags)
+
+        # per-sample detector flags
+
+        if self.det_flags is not None:
+            local_pairdiff_dets = pairdiff_obs.detdata.detectors
+            pairdiff_obs.detdata.ensure(
+                self.det_flags, detectors=local_pairdiff_dets, dtype=np.uint8
+                )
+            for det_pair, (det1, det2) in detector_pairs.items():
+                flags1 = obs.detdata[self.det_flags][det1]
+                flags2 = obs.detdata[self.det_flags][det2]
+                flags = flags1 | flags2
+                for prefix in self.prefixes:
+                    pairdiff_det = f"{prefix}_{det_pair}"
+                    pairdiff_obs.detdata[self.det_flags][pairdiff_det] = flags
 
         return
 

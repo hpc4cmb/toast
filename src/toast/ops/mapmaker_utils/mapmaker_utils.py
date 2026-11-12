@@ -422,6 +422,7 @@ class BuildInverseCovariance(Operator):
             if weight_nnz == 0:
                 msg = "No valid detectors. Could not infer the pointing matrix "
                 msg += "dimensions from the data."
+                msg += f" dets = {dets}, weights = {self.weights}, detdata = {ob.detdata}"
                 raise RuntimeError(msg)
             cov_nnz = int(weight_nnz * (weight_nnz + 1) // 2)
             data[self.inverse_covariance] = PixelData(
