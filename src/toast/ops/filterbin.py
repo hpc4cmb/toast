@@ -8,6 +8,7 @@ import re
 from glob import glob
 from time import time
 
+import astropy.io.fits as pf
 import astropy.units as u
 import numpy as np
 import scipy.io
@@ -15,6 +16,7 @@ import scipy.sparse
 import traitlets
 from ruamel.yaml import YAML
 
+from .. import qarray as qa
 from .._libtoast import (
     accumulate_observation_matrix,
     add_matrix,
@@ -22,6 +24,8 @@ from .._libtoast import (
     expand_matrix,
     fourier_templates,
     legendre_templates,
+    ops_scan_map_float32,
+    ops_scan_map_float64,
 )
 from ..intervals import IntervalList
 from ..mpi import MPI, get_world
@@ -33,13 +37,14 @@ from ..traits import (
     Float,
     Instance,
     Int,
+    List,
     Quantity,
     Unicode,
     trait_docs,
     string_to_trait,
     trait_to_string,
 )
-from ..utils import Logger
+from ..utils import Logger, AlignedF64
 from .copy import Copy
 from .delete import Delete
 from .mapmaker_solve import SolverLHS, SolverRHS, solve
@@ -48,7 +53,6 @@ from .memory_counter import MemoryCounter
 from .operator import Operator
 from .pipeline import Pipeline
 from .pointing import BuildPixelDistribution
-from .scan_map import ScanMap, ScanMask
 
 yaml = YAML()
 
@@ -412,10 +416,12 @@ class FilterBin(Operator):
         help="YAML file containing a dictionary of filter configurations per observation.",
     )
 
-    deproject_nnz = Int(
-        1,
-        help="Number of deprojection templates to regress.  Must be less than "
-        "or equal to number of columns in `deproject_map`.",
+    valid_deproject_modes = ["gain", "x-position", "y-position", "width", "ellipticity"]
+
+    deproject_modes = List(
+        ["gain", "pointing", "width", "ellipticity"],
+        help=f"Differential beam modes to deproject. One or more of "
+        f"{valid_deproject_modes}",
     )
 
     deproject_pattern = Unicode(
@@ -609,6 +615,17 @@ class FilterBin(Operator):
         "If the limit is is positive and rcond < limit, use pseudoinverse.  "
         "If the limit is negative and rcond < abs(limit), reject detector.",
     )
+
+    @traitlets.validate("deproject_modes")
+    def _check_det_mask(self, proposal):
+        check = proposal["value"]
+        for value in check:
+            if value not in self.valid_deproject_modes:
+                raise traitlets.TraitError(
+                    f"{value} is not a valid deproject_mode "
+                    f"(one of {self.valid_deproject_modes})"
+                )
+        return check
 
     @traitlets.validate("det_mask")
     def _check_det_mask(self, proposal):
@@ -956,7 +973,9 @@ class FilterBin(Operator):
                     self.deproject_map is not None
                     and self._deproject_pattern.match(det) is not None
                 ):
-                    self._add_deprojection_templates(data, obs, pixels, det_templates)
+                    self._add_deprojection_templates(
+                        data, obs, det, pixels, det_templates
+                    )
                     # Must re-evaluate the template covariance
                     det_templates.reset()
 
@@ -1495,38 +1514,111 @@ class FilterBin(Operator):
 
         return templates
 
+    def _get_psi_pol(self, obs, det):
+        """Parse polarization angle in radians from the focalplane
+        dictionary.
+        """
+        focalplane = obs.telescope.focalplane
+        if det not in focalplane:
+            raise RuntimeError(f"focalplane does not include {det}")
+        props = focalplane[det]
+        # Find the correct polarization angle key
+        if "psi_pol" in props.colnames:
+            psi_pol = props["psi_pol"].to_value(u.radian)
+        elif "pol_angle" in props.colnames:
+            warnings.warn(
+                "Use psi_pol and psi_uv rather than pol_angle", DeprecationWarning
+            )
+            psi_pol = props["pol_angle"].to_value(u.radian)
+        else:
+            raise RuntimeError(f"focalplane[{det}] does not include psi_pol")
+        return psi_pol
+
     @function_timer
-    def _add_deprojection_templates(self, data, obs, pixels, templates):
+    def _add_deprojection_templates(self, data, obs, det, pixels, templates):
+        # See Appendix C in arXiv:1502.00608v2
         deproject_map = data[self.deproject_map_name]
         map_dist = deproject_map.distribution
-        local_sm, local_pix = map_dist.global_pixel_to_submap(pixels)
+        # local_sm, local_pix = map_dist.global_pixel_to_submap(pixels)
 
         if deproject_map.dtype.char == "d":
-            scan_map = scan_map_float64
+            scan_map = ops_scan_map_float64
         elif deproject_map.dtype.char == "f":
-            scan_map = scan_map_float32
+            scan_map = ops_scan_map_float32
         else:
             raise RuntimeError("Deprojection supports only float32 and float64 maps")
+        data_scale = 1.0
+        do_zero = True
+        do_subtract = False
+        do_scale = False
+        use_accel = False
 
+        # Need detector orientation from the quaternions. We know that
+        # the quaternions have been computed to get the pixel numbers
+        quats = obs.detdata[self.binning.stokes_weights.detector_pointing.quats][det]
+        _, _, psi = qa.to_iso_angles(quats)
+        psi_pol = self._get_psi_pol(obs, det)
+        psi -= psi_pol
+        # Reverse the angle to rotate into focalplane basis
+        psi = -psi
+
+        # Deprojection map columns are
+        # T dT/dtheta dT/dPhi d2T/d2theta d2T/dthetadphi d2T/d2phi
+        nnz = deproject_map.n_value
         nsample = pixels.size
-        nnz = self._deproject_nnz
-        weights = np.zeros([nsample, nnz], dtype=np.float64)
+        weights = np.zeros([1, nsample, nnz], dtype=np.float64)
         dptemplate_raw = AlignedF64.zeros(nsample)
         dptemplate = dptemplate_raw.array()
-        for inz in range(self._deproject_nnz):
+
+        for itemplate, deproject_mode in enumerate(self.deproject_modes):
             weights[:] = 0
-            weights[:, inz] = 1
+            if deproject_mode == "gain":
+                name = "deproject_gain"
+                weights[0, :, 0] = 1
+            elif deproject_mode == "x-position":
+                # Dx
+                name = "deproject_x_offset"
+                weights[0, :, 1] = np.cos(psi)
+                weights[0, :, 2] = -np.sin(psi)
+            elif deproject_mode == "y-position":
+                # Dy
+                name = "deproject_y_offset"
+                weights[0, :, 1] = np.sin(psi)
+                weights[0, :, 2] = np.cos(psi)
+            elif deproject_mode == "width":
+                name = "deproject_diff_width"
+                # D2x + D2y (all sin/cos cancel)
+                weights[0, :, 3] = 1
+                weights[0, :, 5] = 1
+            elif deproject_mode == "ellipticity":
+                name = "deproject_diff_ellipticity"
+                # DxDy
+                weights[0, :, 3] = np.sin(psi) * np.cos(psi)
+                weights[0, :, 4] = np.cos(psi)**2 - np.sin(psi)**2
+                weights[0, :, 5] = -np.sin(psi) * np.cos(psi)
+            else:
+                msg = f"Unknown deprojection mode: {deproject_mode}"
+                raise RuntimeError(msg)
+
+            zero_index = np.array([0], dtype=np.int32)
             scan_map(
-                deproject_map.distribution.n_pix_submap,
-                deproject_map.n_value,
-                local_sm.astype(np.int64),
-                local_pix.astype(np.int64),
-                deproject_map.raw,
-                weights.reshape(-1),
-                template,
+                map_dist.global_submap_to_local,
+                map_dist.n_pix_submap,
+                deproject_map.data,
+                np.atleast_2d(dptemplate),
+                zero_index,
+                np.atleast_2d(pixels),
+                zero_index,
+                weights,
+                zero_index,
+                obs.intervals[None].data,
+                data_scale,
+                do_zero,
+                do_subtract,
+                do_scale,
+                use_accel,
             )
-            name = f"deproject-{inz}"
-            templates.append(name, dptemplate)
+            templates.append(name, [dptemplate.copy()])
         return
 
     @function_timer
@@ -2262,10 +2354,31 @@ class FilterBin(Operator):
     def _load_deprojection_map(self, data):
         if self.deproject_map is None:
             return None
+        if data.comm.world_rank == 0:
+            hdulist = pf.open(self.deproject_map)
+            nnz = len(hdulist[1].columns)
+            if nnz not in [1, 3, 6]:
+                msg = "Unexpected number of columns in deprojection map: "
+                msg += f"{nnz} not in [1, 3, 6]"
+                raise RuntimeError(msg)
+            if "pointing" in self.deproject_modes and nnz < 3:
+                msg = f"Pointing deprojection requires at least 3 columns, not {nnz}"
+                raise RuntimeError(msg)
+            if "width" in self.deproject_modes and nnz < 6:
+                msg = f"Beam width deprojection requires at least 6 columns, not {nnz}"
+                raise RuntimeError(msg)
+            if "ellipticity" in self.deproject_modes and nnz < 6:
+                msg = "Beam ellipticity deprojection requires at least 6 columns, "
+                msg += f"not {nnz}"
+                raise RuntimeError(msg)
+        else:
+            nnz = None
+        if data.comm.comm_world is not None:
+            nnz = data.comm.comm_world.bcast(nnz)
         data[self.deproject_map_name] = PixelData(
             data[self.binning.pixel_dist],
             dtype=np.float32,
-            n_value=self.deproject_nnz,
+            n_value=nnz,
             units=self._det_data_units,
         )
         data[self.deproject_map_name].read(self.deproject_map)

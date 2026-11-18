@@ -17,6 +17,7 @@ from ruamel.yaml import YAML
 from toast import ObsMat
 
 from .. import ops as ops
+from .. import qarray as qa
 from ..mpi import MPI, Comm
 from ..noise import Noise
 from ..observation import default_values as defaults
@@ -24,7 +25,9 @@ from ..pixels import PixelData, PixelDistribution
 from ..pixels_io_healpix import read_healpix
 from ..traits import trait_to_string
 from ..vis import set_matplotlib_backend
-from .helpers import close_data, create_ground_data, create_outdir, fake_flags
+from .helpers import (
+    close_data, create_ground_data, create_outdir, create_satellite_data, fake_flags
+)
 from .mpi import MPITestCase
 
 yaml = YAML()
@@ -35,6 +38,204 @@ class FilterBinTest(MPITestCase):
         fixture_name = os.path.splitext(os.path.basename(__file__))[0]
         self.outdir = create_outdir(self.comm, subdir=fixture_name)
         self.nside = 64
+
+    def test_deproject_gain(self):
+        self._test_deproject("gain", modes=["gain"], tol=2e-1)
+
+    def test_deproject_pointing(self):
+        self._test_deproject("pointing", modes=["pointing"], tol=2e-1)
+
+    def test_deproject_width(self):
+        self._test_deproject("width", modes=["width"], tol=2e-1)
+
+    def test_deproject_all(self):
+        self._test_deproject("all", modes=["gain", "pointing", "width"], tol=5e-1)
+
+    def _test_deproject(self, test_name, modes, tol):
+        # Create a fake data set for testing.  We use satellite data
+        # where the position angle across pixels varies all the time.
+        fwhm = 1.0 * u.deg
+        data = create_satellite_data(
+            self.comm,
+            fwhm=fwhm,
+            hwp_rpm=None,
+            flagged_pixels=False,
+            flagged_obs=False,
+            flagged_proc=True,
+            pixel_per_process=4,
+        )
+
+        nside = 512
+        lmax = 2 * nside
+
+        # Supporting operators
+
+        default_model = ops.DefaultNoiseModel(noise_model="noise_model")
+        default_model.apply(data)
+
+        detpointing = ops.PointingDetectorSimple()
+        pixels = ops.PixelsHealpix(
+            nside=nside,
+            detector_pointing=detpointing,
+        )
+        weights = ops.StokesWeights(
+            mode="IQU",
+            hwp_angle=None,
+            detector_pointing=detpointing,
+        )
+
+        # Create a sky map and a matching deprojection map
+
+        ell = np.arange(lmax + 1, dtype=int)
+        cl = np.zeros(lmax + 1, dtype=float)
+        cl[1:] = ell[1:]**(-2.)  # Use a power-law spectrum as input
+        fname_alm = os.path.join(self.outdir, f"input_alm.{test_name}.fits")
+        fname_map = os.path.join(self.outdir, f"input_map.{test_name}.fits")
+        fname_deproject = os.path.join(self.outdir, f"deproject_map.{test_name}.fits")
+        if data.comm.world_rank == 0:
+            alm = hp.synalm(cl, new=True)
+            # Write the unsmoothed alm with zero polarization
+            hp.write_alm(fname_alm, [alm, alm * 0, alm * 0])
+            # Now smooth the alm with average FWHM and derive deprojection maps
+            bl = hp.gauss_beam(fwhm.to_value(u.rad), lmax=lmax, pol=False)
+            blcut = bl > 1e-3
+            alm = hp.smoothalm(alm, beam_window=bl * blcut) # fwhm=fwhm.to_value(u.rad))
+            m, dtheta, dphi = hp.alm2map_der1(alm, nside)
+            alm_dtheta = hp.map2alm(dtheta, lmax=lmax)
+            alm_dphi = hp.map2alm(dphi, lmax=lmax)
+            # cut out the small noisy scales in the derivative maps
+            alm_dtheta = hp.smoothalm(alm_dtheta, beam_window=blcut)
+            alm_dphi = hp.smoothalm(alm_dphi, beam_window=blcut)
+            _, dtheta_dtheta, dphi_dtheta = hp.alm2map_der1(alm_dtheta, nside)
+            _, dtheta_dphi, dphi_dphi = hp.alm2map_der1(alm_dphi, nside)
+            # Average the mixed term to reduce numerical noise
+            dtheta_dphi = 0.5 * (dtheta_dphi + dphi_dtheta)
+            # Write the IQU input map with zero polarization
+            input_map = [m, m * 0, m * 0]
+            hp.write_map(fname_map, input_map, dtype=np.float32)
+            # Write the deprojection map. The column order matches output
+            # from the synfast executable
+            deproject_map = [m, dtheta, dphi, dtheta_dtheta, dtheta_dphi, dphi_dphi]
+            names = ["T", "d_theta", "d_phi", "d2_theta", "d_theta_d_phi", "d2_phi"]
+            hp.write_map(
+                fname_deproject, deproject_map, column_names=names, dtype=np.float32
+            )
+            # Make plots of the power spectra
+            import matplotlib.pyplot as plt
+            cl = [hp.anafast(deproject_map[i], lmax=lmax) for i in range(6)]
+            nrow, ncol = 2, 3
+            fig = plt.figure(figsize=[ncol * 6, nrow * 4])
+            fig.suptitle("Deprojection map power spectra")
+            for i, name in enumerate(names):
+                ax = fig.add_subplot(nrow, ncol, 1 + i)
+                ax.loglog(ell[2:], cl[i][2:])
+                ax.set_title(name)
+                ax.set_xlabel(r"Multipole, $\ell$")
+                ax.set_ylabel(r"C$_\ell$")
+            fig.tight_layout()
+            fname_plot = os.path.join(self.outdir, f"deproject_cl.{test_name}.png")
+            fig.savefig(fname_plot)
+
+        if "pointing" in modes:
+            # Perturb detector positions
+            sigma_pointing = 0.1 * fwhm.to_value(u.rad)
+            for ob in data.obs:
+                fp = ob.telescope.focalplane
+                for idet, det in enumerate(sorted(ob.select_local_detectors())):
+                    quat = fp[det]["quat"]
+                    # Perturbation quaternion
+                    if False:
+                        theta = (-1)**idet * np.radians(1 / 60)
+                        phi = (idet // 2) * np.radians(45)
+                    else:
+                        theta = np.random.randn() * sigma_pointing
+                        phi = np.random.rand() * 2 * np.pi
+                    perturb = qa.from_iso_angles(theta, phi, 0)
+                    quat = qa.mult(quat, perturb)
+                    fp[det]["quat"] = quat
+
+        # Scan TOD from alm
+
+        ops.ScanAlm(
+            file=fname_alm,
+            detector_pointing=detpointing,
+            stokes_weights=weights,
+            fwhm=fwhm,
+            det_data="signal",
+        ).apply(data)
+
+        if "width" in modes:
+            # Make another copy with wider beams and mix the two versions
+            ops.ScanAlm(
+                file=fname_alm,
+                detector_pointing=detpointing,
+                stokes_weights=weights,
+                fwhm=fwhm * 1.1,
+                det_data="smooth signal",
+            ).apply(data)
+
+            for ob in data.obs:
+                for det in ob.select_local_detectors():
+                    if "B" in det:
+                        ob.detdata["signal"][det] = ob.detdata["smooth signal"][det]
+
+        if "gain" in modes:
+            # Add gain fluctuations
+            ops.GainScrambler(sigma=1e-2).apply(data)
+
+        # Pairdifference
+
+        ops.PairDifference(
+            fpkeys=["pixel"], pair_name="{pixel}", in_place=True
+        ).apply(data)
+
+        # Make copies for comparison
+
+        ops.Copy(detdata=[("signal", "input")]).apply(data)
+
+        # Bin, deproject and bin again
+
+        pairdiff_weights = ops.StokesWeightsPairDiff(
+            detector_pointing=detpointing,
+            mode="IQU",
+            hwp_angle=None,
+        )
+
+        binner = ops.BinMap(
+            pixel_pointing=pixels,
+            stokes_weights=pairdiff_weights,
+        )
+
+        ops.FilterBin(
+            name="filterbin",
+            binning=binner,
+            poly_filter_order=None,
+            output_dir=self.outdir,
+            write_binmap=True,
+            write_map=True,
+            write_hits=True,
+            deproject_map=fname_deproject,
+            deproject_pattern="pairdiff_.*",
+            deproject_modes=[
+                "gain", "x-position", "y-position", "width", "ellipticity"
+            ],
+        ).apply(data)
+
+        # Verify significant reduction in T->P leakage
+
+        for ob in data.obs:
+            dets = ob.detdata.detectors
+            for det in dets:
+                if det.startswith("pairsum_"):
+                    continue
+                orig = ob.detdata["input"][det]
+                filtered = ob.detdata["signal"][det]
+                rms1 = np.std(orig)
+                rms2 = np.std(filtered)
+                print(f"{det} : {rms1} : {rms2} : {rms2 / rms1}")
+                assert rms2 < tol * rms1
+
+        close_data(data)
 
     def test_extend_turnaround(self):
         # Create a fake ground data set for testing

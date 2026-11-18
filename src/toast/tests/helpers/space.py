@@ -29,6 +29,7 @@ def create_space_telescope(
     pixel_per_process=1,
     width=5.0 * u.degree,
     freqs=None,
+    fwhm=10.0 * u.arcmin,
 ):
     """Create a fake satellite telescope with at least one pixel per process."""
     npix = 1
@@ -44,6 +45,7 @@ def create_space_telescope(
             psd_net=0.05 * u.K * np.sqrt(1 * u.second),
             psd_fknee=(sample_rate / 2000.0),
             width=width,
+            fwhm=fwhm,
         )
     else:
         fp_detdata = list()
@@ -57,6 +59,7 @@ def create_space_telescope(
                 psd_fknee=(sample_rate / 2000.0),
                 bandcenter=freq,
                 width=width,
+                fwhm=fwhm,
             )
             if fov is None:
                 fov = fp_freq.field_of_view
@@ -130,6 +133,7 @@ def create_satellite_data(
     flagged_obs=True,
     flagged_proc=True,
     freqs=None,
+    fwhm=10.0 * u.arcmin,
 ):
     """Create a data object with a simple satellite sim.
 
@@ -165,6 +169,7 @@ def create_satellite_data(
         pixel_per_process=pixel_per_process,
         width=width,
         freqs=freqs,
+        fwhm=fwhm,
     )
 
     # Create a schedule
