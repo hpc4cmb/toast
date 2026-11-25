@@ -13,6 +13,7 @@ import traitlets
 from astropy import units as u
 from astropy.table import QTable
 
+from .. import qarray as qa
 from .stokes_weights import StokesWeights
 from ..data import Data
 from ..instrument import Focalplane, Telescope
@@ -321,6 +322,18 @@ class PairDifference(Operator):
                 for prefix in self.prefixes:
                     if field_name == "name":
                         fields[field_name].append(f"{prefix}_{det_pair}")
+                    elif field_name == "quat":
+                        # Average the quaternions without breaking polarization
+                        quat1 = fp[det1]["quat"]
+                        quat2 = fp[det2]["quat"]
+                        # Combine the quaternions 
+                        theta1, phi1, psi1 = qa.to_iso_angles(quat1)
+                        theta2, phi2, psi2 = qa.to_iso_angles(quat2)
+                        psi = np.mean(np.unwrap([psi1, psi2], period=np.pi / 2))
+                        pos1 = qa.from_iso_angles(theta1, phi1, psi)
+                        pos2 = qa.from_iso_angles(theta2, phi2, psi)
+                        quat = qa.norm(0.5 * (pos1 + pos2))
+                        fields[field_name].append(quat)
                     else:
                         fields[field_name].append(fp[det1][field_name])
         pairdiff_det_data = QTable(

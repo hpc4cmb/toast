@@ -10,7 +10,15 @@ from time import time
 
 import astropy.io.fits as pf
 import astropy.units as u
+try:
+    from ducc0 import sht
+
+    ducc_available = True
+except (ModuleNotFoundError, ImportError) as e:
+    ducc_available = False
+import healpy as hp
 import numpy as np
+from pshmem import MPIShared
 import scipy.io
 import scipy.sparse
 import traitlets
@@ -55,6 +63,118 @@ from .pipeline import Pipeline
 from .pointing import BuildPixelDistribution
 
 yaml = YAML()
+
+
+def synthesis_extra_general(alm=None, spin=0, lmax=None, loc=None, epsilon=1e-8):
+    """An extension of ducc0.synthesis_general that samples the provided
+    a_lm expansion and its derivatives at provided locations
+
+    Derivatives against the longitude coordinate, phi, are divided by sin(theta) 
+    """
+
+    # ducc0 assumes that a_lm is always 2-dimensional
+    alm = np.atleast_2d(alm)
+
+    # We'll need the coordinates to evaluate the derivatives
+    theta, phi = loc.T.copy()
+    sintheta = np.sin(theta)
+    sinthetainv = 1 / sintheta
+    sinthetainvsq = sinthetainv**2
+
+    # Evaluate the expansion at (theta, phi)
+    values = sht.synthesis_general(
+        alm=alm,
+        spin=spin,
+        lmax=lmax,
+        loc=loc,
+        epsilon=epsilon,
+    )
+
+    # Derivatives are based on
+    # Varshalovich, Moskalev & Khersonskii:
+    #     Quantum Theory of Angular Momentum (1988)
+    # and Niels R. Walet's electronic version of the above at
+    #     https://arxiv.org/abs/2609.06115
+
+    # ell and m at each location
+    ellvec, mvec = hp.Alm.getlm(lmax=lmax)
+
+    # First order derivatives
+    #
+    # dT / dphi
+    dphi = sht.synthesis_general(
+        alm=1j * mvec * alm,
+        spin=spin,
+        lmax=lmax,
+        loc=loc,
+        epsilon=epsilon,
+    )
+
+    # dT / dtheta
+    ellvec_dtheta, mvec_dtheta = hp.Alm.getlm(lmax=lmax + 1)
+    alm_dtheta = np.zeros(ellvec_dtheta.size, dtype=complex)
+    # Some useful shorthands
+    ell = ellvec_dtheta
+    m = mvec_dtheta
+    G = (ell - 1) * np.sqrt(
+        (ell**2 - m**2) / ((2 * ell - 1) * (2 * ell + 1))
+    )
+    H = -(ell + 2) * np.sqrt(
+        ((ell + 1)**2 - m**2) / ((2 * ell + 3) * (2 * ell + 1))
+    )
+    for ialm, (ell, m) in enumerate(zip(ellvec_dtheta, mvec_dtheta)):
+        if ell > 0:  # Monopole derivative is zero
+            iprev = hp.Alm.getidx(lmax, ell - 1, m)
+            alm_dtheta[ialm] += G[ialm] * alm[0, iprev]
+        if ell < lmax:
+            inext = hp.Alm.getidx(lmax, ell + 1, m)
+            alm_dtheta[ialm] += H[ialm] * alm[0, inext]
+    dtheta = sht.synthesis_general(
+        alm=np.atleast_2d(alm_dtheta),
+        spin=spin,
+        lmax=lmax + 1,
+        loc=loc,
+        epsilon=epsilon,
+    ) * sinthetainv
+
+    # Second order derivatives
+    #
+    # d2T / dphi2
+    dphi2 = sht.synthesis_general(
+        alm=-mvec**2 * alm,
+        spin=spin,
+        lmax=lmax,
+        loc=loc,
+        epsilon=epsilon,
+    )
+
+    # d2T / dtheta2 is a little bit more involved
+    term1 = sht.synthesis_general(
+        alm=-ellvec * (ellvec + 1) * alm,
+        spin=spin,
+        lmax=lmax,
+        loc=loc,
+        epsilon=epsilon,
+    )
+    term2 = -dphi2 * sinthetainvsq
+    term3 = -dtheta * np.cos(theta) * sinthetainv  # cot(theta)
+    dtheta2 = term1 + term2 + term3
+
+    # d2T / dphidtheta
+    dphidtheta = sht.synthesis_general(
+        alm=np.atleast_2d(1j * mvec_dtheta * alm_dtheta),
+        spin=spin,
+        lmax=lmax + 1,
+        loc=loc,
+        epsilon=epsilon,
+    ) * sinthetainv
+
+    # Scale phi-derivatives to make them independent of theta
+    dphi *= sinthetainv
+    dphidtheta *= sinthetainv
+    dphi2 *= sinthetainvsq
+
+    return values, dphi, dtheta, dphi2, dphidtheta, dtheta2
 
 
 class SparseTemplates:
@@ -410,6 +530,13 @@ class FilterBin(Operator):
         "intensity map and its derivatives",
     )
 
+    deproject_alm = Unicode(
+        None,
+        allow_none=True,
+        help="Healpix alm expansion of the temperature sky. It will be used to "
+        "sample the sky signal and its derivatives in deprojection. "
+    )
+
     filter_config_file = Unicode(
         None,
         allow_none=True,
@@ -419,7 +546,7 @@ class FilterBin(Operator):
     valid_deproject_modes = ["gain", "x-position", "y-position", "width", "ellipticity"]
 
     deproject_modes = List(
-        ["gain", "pointing", "width", "ellipticity"],
+        ["gain", "x-position", "y-position", "width", "ellipticity"],
         help=f"Differential beam modes to deproject. One or more of "
         f"{valid_deproject_modes}",
     )
@@ -748,6 +875,10 @@ class FilterBin(Operator):
                 msg = f"You must set the '{trait}' trait before calling exec()"
                 raise RuntimeError(msg)
 
+        if self.deproject_map is not None and self.deproject_alm is not None:
+            msg = "You cannot deproject both a map and a_lm"
+            raise RuntimeError(msg)
+
         # We may need to reconfigure the provided binner but will
         # restore the settings in the end
 
@@ -858,6 +989,11 @@ class FilterBin(Operator):
             "FilterBin: Loaded deprojection map in", comm=self.comm, timer=timer
         )
 
+        self._load_deprojection_alm(data)
+        log.debug_rank(
+            "FilterBin: Loaded deprojection a_lm in", comm=self.comm, timer=timer
+        )
+
         self._bin_map(data, detectors, filtered=False, extra_header=extra_header)
         log.debug_rank(
             "FilterBin: Binned unfiltered map in", comm=self.comm, timer=timer
@@ -940,8 +1076,9 @@ class FilterBin(Operator):
                     continue
 
                 deproject = (
-                    self.deproject_map is not None
-                    and self._deproject_pattern.match(det) is not None
+                    (
+                        self.deproject_map is not None or self.deproject_alm is not None
+                    ) and self._deproject_pattern.match(det) is not None
                 )
 
                 if deproject or self.write_obs_matrix:
@@ -970,11 +1107,21 @@ class FilterBin(Operator):
                         continue
 
                 if (
-                    self.deproject_map is not None
-                    and self._deproject_pattern.match(det) is not None
+                        self.deproject_map is not None and
+                        self._deproject_pattern.match(det) is not None
                 ):
-                    self._add_deprojection_templates(
+                    self._add_deprojection_templates_from_map(
                         data, obs, det, pixels, det_templates
+                    )
+                    # Must re-evaluate the template covariance
+                    det_templates.reset()
+
+                if (
+                        self.deproject_alm is not None and
+                        self._deproject_pattern.match(det) is not None
+                ):
+                    self._add_deprojection_templates_from_alm(
+                        data, obs, det, det_templates
                     )
                     # Must re-evaluate the template covariance
                     det_templates.reset()
@@ -1535,8 +1682,65 @@ class FilterBin(Operator):
         return psi_pol
 
     @function_timer
-    def _add_deprojection_templates(self, data, obs, det, pixels, templates):
-        # See Appendix C in arXiv:1502.00608v2
+    def _add_deprojection_templates_from_alm(self, data, obs, det, templates):
+        # See Appendix C in arXiv:1502.00608v2 for BICEP deprojection formulation
+
+        quats = obs.detdata[self.binning.stokes_weights.detector_pointing.quats][det]
+        theta, phi, psi = qa.to_iso_angles(quats)
+        # Put detector position in a single array for ducc
+        loc = np.vstack([theta, phi]).T.copy()
+        # We'll need the position angle to rotate the sky derivatives
+        # into the focalplane frame
+        psi_pol = self._get_psi_pol(obs, det)
+        psi -= psi_pol
+        # Reverse the angle to rotate into focalplane basis
+        psi = -psi
+
+        nsample = obs.n_local_samples
+        dptemplate_raw = AlignedF64.zeros(nsample)
+        dptemplate = dptemplate_raw.array()
+
+        values, dphi, dtheta, dphi2, dphidtheta, dtheta2 = synthesis_extra_general(
+                    alm=self._deproject_alm.data,
+                    spin=0,
+                    lmax=self._deproject_lmax,
+                    loc=loc,
+                    epsilon=1e-8,
+        )
+
+        for itemplate, deproject_mode in enumerate(self.deproject_modes):
+            if deproject_mode == "gain":
+                name = "deproject_gain"
+                dptemplate[:] = values
+            elif deproject_mode == "x-position":
+                # Dx
+                name = "deproject_x_offset"
+                dptemplate[:] = np.cos(psi) * dtheta - np.sin(psi) * dphi
+            elif deproject_mode == "y-position":
+                # Dy
+                name = "deproject_y_offset"
+                dptemplate[:] = np.sin(psi) * dtheta + np.cos(psi) * dphi
+            elif deproject_mode == "width":
+                name = "deproject_diff_width"
+                # D2x + D2y (all sin/cos cancel)
+                dptemplate[:] = dphi2 + dtheta2
+            elif deproject_mode == "ellipticity":
+                name = "deproject_diff_ellipticity"
+                # DxDy
+                dptemplate[:] = \
+                    np.sin(psi) * np.cos(psi) * dtheta2 \
+                    + (np.cos(psi)**2 - np.sin(psi)**2) * dphidtheta \
+                    - np.sin(psi) * np.cos(psi) * dphi2
+            else:
+                msg = f"Unknown deprojection mode: {deproject_mode}"
+                raise RuntimeError(msg)
+
+            templates.append(name, [dptemplate.copy()])
+        return
+
+    @function_timer
+    def _add_deprojection_templates_from_map(self, data, obs, det, pixels, templates):
+        # See Appendix C in arXiv:1502.00608v2 for BICEP deprojection formulation
         deproject_map = data[self.deproject_map_name]
         map_dist = deproject_map.distribution
         # local_sm, local_pix = map_dist.global_pixel_to_submap(pixels)
@@ -2349,6 +2553,45 @@ class FilterBin(Operator):
                 if key in data:
                     data[key].clear()
                     del data[key]
+
+    @function_timer
+    def _load_deprojection_alm(self, data):
+        if self.deproject_alm is None:
+            return None
+        if not ducc_available:
+            raise RuntimeError("Deprojection a_lm provided but ducc0 is not available")
+        if data.comm.world_rank == 0:
+            alm, mmax = hp.read_alm(self.deproject_alm, return_mmax=True)
+            lmax = hp.Alm.getlmax(alm.size, mmax=mmax)
+            if lmax != mmax:
+                msg = f"Deprojection currently requires lmax = mmax, but in"
+                msg += f"{self.deproject_alm} lmax = {lmax} and mmax = {mmax}"
+                raise RuntimeError(msg)
+            alm = np.atleast_2d(alm)
+            alm_shape = alm.shape
+        else:
+            alm = None
+            alm_shape = None
+            lmax = None
+
+        world_comm = data.comm.comm_world
+        if world_comm is not None:
+            alm_shape = world_comm.bcast(alm_shape)
+            self._deproject_lmax = world_comm.bcast(lmax)
+            self._deproject_alm = MPIShared(
+                alm_shape,
+                complex,
+                world_comm,
+                comm_node=data.comm.comm_world_node,
+                comm_node_rank=data.comm.comm_world_node_rank,
+            )
+            self._deproject_alm.set(alm)
+        else:
+            self._deproject_alm = alm
+            self._deproject_lmax = lmax
+
+        self._deproject_pattern = re.compile(self.deproject_pattern)
+        return
 
     @function_timer
     def _load_deprojection_map(self, data):
