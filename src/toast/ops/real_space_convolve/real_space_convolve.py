@@ -18,7 +18,7 @@ from .kernels import real_space_convolve
 
 @trait_docs
 class SimRealSpaceConvolve(Operator):
-    """Operator which convolves a HEALPix map with a beam in real space.
+    """Operator convolving a HEALPix map with a beam in real space.
 
     The beam is a set of nodes around the line of sight, each with a weight for I
     and a weight shared by Q and U (see `RealSpaceBeam`).  The same beam is used
