@@ -2,7 +2,10 @@
 # All rights reserved.  Use of this source code is governed by
 # a BSD-style license that can be found in the LICENSE file.
 
+import healpy as hp
 import numpy as np
+
+from ... import qarray as qa
 
 
 class RealSpaceBeam(object):
@@ -11,7 +14,8 @@ class RealSpaceBeam(object):
     Each node is a rotation from the beam center to the node, in the detector
     frame, whose Z axis is the line of sight and whose X axis is the direction of
     polarization sensitivity.  Each node has a weight for I and a weight shared by
-    Q and U.
+    Q and U.  The nodes are stored in NESTED pixel order of their directions,
+    which speeds up the compiled kernel for IQU maps.
 
     Args:
         quats (array):  The node quaternions, shape (n_node, 4).
@@ -37,6 +41,17 @@ class RealSpaceBeam(object):
             if weights is not None and weights.shape != (n_node,):
                 msg = f"Beam {name} have shape {weights.shape}, expected ({n_node},)"
                 raise ValueError(msg)
+
+        # Consecutive nodes in NESTED pixel order are close on the sky, so they share
+        # map pixels and the compiled kernel reuses their transport.  At NSIDE 2^20
+        # the pixels are much smaller than the node spacing, so each node gets its
+        # own index.
+        dirs = qa.rotate(self.quats, np.array([0.0, 0.0, 1.0]))
+        order = np.argsort(hp.vec2pix(2**20, *dirs.T, nest=True), kind="stable")
+        self.quats = self.quats[order]
+        self.weights_I = self.weights_I[order]
+        if self.weights_P is not None:
+            self.weights_P = self.weights_P[order]
 
     @classmethod
     def load(cls, path):
