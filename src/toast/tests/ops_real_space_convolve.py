@@ -13,7 +13,7 @@ from astropy.io import fits
 from .. import ops as ops
 from .. import qarray as qa
 from ..accelerator import ImplementationType
-from ..instrument_coords import xieta_to_quat
+from ..instrument_coords import quat_to_xieta, xieta_to_quat
 from ..intervals import IntervalList
 from ..observation import default_values as defaults
 from ..ops.real_space_convolve.kernels import real_space_convolve
@@ -78,7 +78,7 @@ class RealSpaceConvolveTest(MPITestCase):
         return path
 
     def write_beam(self, name, beam):
-        path = os.path.join(self.outdir, name)
+        path = os.path.join(self.outdir, f"beam_{name}")
         if self.rank == 0:
             beam.save(path)
         self.barrier()
@@ -245,7 +245,9 @@ class RealSpaceConvolveTest(MPITestCase):
 
     def test_orientation(self):
         # A node 1 degree from the center, along +declination of the beam map,
-        # lies opposite the polarization direction of the detector.
+        # lies opposite the polarization direction of a detector with angle zero.
+        # Each detector sees the beam rotated by its own angle gamma, so the node
+        # stays fixed to the focal plane.
         data = create_satellite_data(self.comm, obs_time=2 * u.minute)
         nside = 64
         maps = self.random_map(nside, 3.0)
@@ -259,8 +261,11 @@ class RealSpaceConvolveTest(MPITestCase):
             stokes_weights=weights,
         ).apply(data)
         weights.apply(data)
+        gammas = list()
         for ob in data.obs:
             for det in ob.select_local_detectors(flagmask=defaults.det_mask_invalid):
+                _, _, gamma = quat_to_xieta(ob.telescope.focalplane[det]["quat"])
+                gammas.append(gamma)
                 theta, phi, psi = qa.to_iso_angles(ob.detdata[detpointing.quats][det])
                 los = hp.ang2vec(theta, phi)
                 e_theta = np.stack(
@@ -275,7 +280,9 @@ class RealSpaceConvolveTest(MPITestCase):
                     [-np.sin(phi), np.cos(phi), np.zeros_like(phi)], axis=-1
                 )
                 pol = np.cos(psi)[:, None] * e_theta + np.sin(psi)[:, None] * e_phi
-                node = np.cos(delta) * los - np.sin(delta) * pol
+                # The detector X axis rotated by -gamma about the line of sight.
+                x0 = np.cos(gamma) * pol - np.sin(gamma) * np.cross(los, pol)
+                node = np.cos(delta) * los - np.sin(delta) * x0
                 expected = hp.get_interp_val(maps[0], *hp.vec2ang(node))
                 nt.assert_allclose(
                     ob.detdata["conv"][det],
@@ -283,6 +290,9 @@ class RealSpaceConvolveTest(MPITestCase):
                     rtol=0,
                     atol=1e-12 * np.std(maps[0]),
                 )
+        # The detectors cover several polarization angles, so the rotation is
+        # exercised.
+        self.assertGreater(np.ptp(gammas), 1.0)
         close_data(data)
 
     def test_pencil_intensity(self):
@@ -404,24 +414,26 @@ class RealSpaceConvolveTest(MPITestCase):
             "err_IP.fits", beam_from_directions([1.0, 0, 0], [1.0], [1.0])
         )
         _, weights_I = self.pointing("I")
+        _, weights_QU = self.pointing("QU")
         _, weights_IQU = self.pointing("IQU")
         _, weights_iau = self.pointing("IQU")
         weights_iau.IAU = True
         valid = dict(maps=iqu, beam_file=beam_IP, stokes_weights=weights_IQU)
         bad = [
-            (dict(beam_file=None), "'beam_file'"),
-            (dict(stokes_weights=None), "'stokes_weights'"),
-            (dict(maps=None), "exactly one"),
-            (dict(file="unused.fits"), "exactly one"),
-            (dict(stokes_weights=weights_iau), "IAU"),
-            (dict(maps=iqu[:1]), "components"),
-            (dict(stokes_weights=weights_I), "components"),
-            (dict(maps=iqu[:2], stokes_weights=weights_I), "components"),
-            (dict(beam_file=beam_I), "Q and U weights"),
+            (dict(beam_file=None), RuntimeError, "'beam_file'"),
+            (dict(stokes_weights=None), RuntimeError, "'stokes_weights'"),
+            (dict(maps=None), RuntimeError, "exactly one"),
+            (dict(file="unused.fits"), RuntimeError, "exactly one"),
+            (dict(stokes_weights=weights_iau), RuntimeError, "IAU"),
+            (dict(maps=iqu[:1]), RuntimeError, "components"),
+            (dict(maps=iqu[:1], stokes_weights=weights_QU), RuntimeError, "components"),
+            (dict(maps=iqu[:2], stokes_weights=weights_I), RuntimeError, "components"),
+            (dict(beam_file=beam_I), ValueError, "BEAM_P"),
+            (dict(beam_file=beam_I, stokes_weights=weights_QU), ValueError, "BEAM_P"),
         ]
-        for change, message in bad:
+        for change, error, message in bad:
             traits = dict(valid, **change)
-            with self.assertRaisesRegex(RuntimeError, message):
+            with self.assertRaisesRegex(error, message):
                 ops.SimRealSpaceConvolve(det_data="conv", **traits).apply(data)
         close_data(data)
 
@@ -500,7 +512,7 @@ class RealSpaceConvolveTest(MPITestCase):
                     intervals,
                     nside,
                     maps,
-                    np.array([[0.0, 0.0, 0.0, 1.0]]),
+                    np.array([ZAXIS]),
                     np.ones(1),
                     np.ones(1),
                     impl=impl,

@@ -262,8 +262,9 @@ void real_space_convolve_spin2_transport(
     return;
 }
 
-// Beam-convolved I, Q and U at one sample, in the meridian basis of the line of
-// sight.  Q and U are computed only for a three-component map.
+// Beam-convolved Stokes parameters at one sample, in the meridian basis of the
+// line of sight.  The nnz map components, and the output, are I; Q, U; or
+// I, Q, U.  Nodes with zero Q and U weight skip the polarization work.
 
 void real_space_convolve_inner(
     int64_t const & nside,
@@ -291,6 +292,10 @@ void real_space_convolve_inner(
     double phi_los = ::atan2(los[1], los[0]);
 
     int64_t n_pix = 12 * nside * nside;
+    bool has_I = (nnz != 2);
+    bool has_P = (nnz > 1);
+    int64_t off_Q = has_I ? n_pix : 0;
+    int64_t off_U = off_Q + n_pix;
 
     int64_t pix[4];
     double wgt[4];
@@ -308,15 +313,15 @@ void real_space_convolve_inner(
     int64_t cache_pix[n_cache];
     double cache_cos[n_cache];
     double cache_sin[n_cache];
-    if (nnz == 3) {
+    if (has_P) {
         for (int64_t slot = 0; slot < n_cache; slot++) {
             cache_pix[slot] = -1;
         }
     }
 
-    stokes[0] = 0.0;
-    stokes[1] = 0.0;
-    stokes[2] = 0.0;
+    double sum_I = 0.0;
+    double sum_Q = 0.0;
+    double sum_U = 0.0;
     for (int64_t inode = 0; inode < n_node; inode++) {
         double const * dir = &(node_dirs[3 * inode]);
         for (int64_t k = 0; k < 3; k++) {
@@ -341,12 +346,14 @@ void real_space_convolve_inner(
             nside, ring_angles, z, theta, phi, pix, wgt, pix_z, pix_sth, pix_phi
         );
 
-        double val_I = 0.0;
-        for (int64_t j = 0; j < 4; j++) {
-            val_I += wgt[j] * maps[pix[j]];
+        if (has_I) {
+            double val_I = 0.0;
+            for (int64_t j = 0; j < 4; j++) {
+                val_I += wgt[j] * maps[pix[j]];
+            }
+            sum_I += node_weights_I[inode] * val_I;
         }
-        stokes[0] += node_weights_I[inode] * val_I;
-        if (nnz < 3) {
+        if (!has_P || (node_weights_P[inode] == 0.0)) {
             continue;
         }
 
@@ -366,13 +373,22 @@ void real_space_convolve_inner(
             }
             double cos_2d = cache_cos[slot];
             double sin_2d = cache_sin[slot];
-            double q_pix = maps[n_pix + pix[j]];
-            double u_pix = maps[2 * n_pix + pix[j]];
+            double q_pix = maps[off_Q + pix[j]];
+            double u_pix = maps[off_U + pix[j]];
             val_Q += wgt[j] * (q_pix * cos_2d - u_pix * sin_2d);
             val_U += wgt[j] * (q_pix * sin_2d + u_pix * cos_2d);
         }
-        stokes[1] += node_weights_P[inode] * val_Q;
-        stokes[2] += node_weights_P[inode] * val_U;
+        sum_Q += node_weights_P[inode] * val_Q;
+        sum_U += node_weights_P[inode] * val_U;
+    }
+
+    int64_t k = 0;
+    if (has_I) {
+        stokes[k++] = sum_I;
+    }
+    if (has_P) {
+        stokes[k++] = sum_Q;
+        stokes[k++] = sum_U;
     }
     return;
 }
@@ -435,12 +451,15 @@ void init_ops_real_space_convolve(py::module & m) {
               );
               int64_t n_node = temp_shape[0];
 
+              // The I weights are unused without I in the map, and the P weights
+              // without Q and U.
               double * raw_node_weights_I = extract_buffer <double> (
-                  node_weights_I, "node_weights_I", 1, temp_shape, {n_node}
+                  node_weights_I, "node_weights_I", 1, temp_shape,
+                  {(nnz != 2) ? n_node : -1}
               );
               double * raw_node_weights_P = extract_buffer <double> (
                   node_weights_P, "node_weights_P", 1, temp_shape,
-                  {(nnz == 3) ? n_node : -1}
+                  {(nnz > 1) ? n_node : -1}
               );
 
               // Ring angles are shared by all samples, so they are computed once.

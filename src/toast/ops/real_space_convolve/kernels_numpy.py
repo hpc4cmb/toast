@@ -98,14 +98,17 @@ def _beam_sum(quats, nside, maps, node_dirs, weights_I, weights_P):
     Each node direction is read from the RING map with bilinear interpolation.  Q
     and U of each of the four pixels are transported to the line of sight before
     the weighted sum, so the result is in the meridian basis of the line of sight.
+    Nodes with zero Q and U weight skip the polarization work.
 
     Args:
         quats (array):  The detector quaternions, shape (n_samp, 4).
         nside (int):  The map NSIDE.
-        maps (array):  The RING map, shape (1, n_pix) for I or (3, n_pix) for IQU.
+        maps (array):  The RING map, shape (n_map, n_pix), with the components
+            I; Q, U; or I, Q, U.
         node_dirs (array):  The node directions in the detector frame, (n_node, 3).
-        weights_I (array):  The I node weights.
-        weights_P (array):  The Q and U node weights, unused for an I map.
+        weights_I (array):  The I node weights, unused if the map has no I.
+        weights_P (array):  The Q and U node weights, unused if the map has no Q
+            and U.
 
     Returns:
         (array):  The beam-convolved Stokes parameters, shape (n_map, n_samp).
@@ -113,8 +116,11 @@ def _beam_sum(quats, nside, maps, node_dirs, weights_I, weights_P):
     """
     n_samp = len(quats)
     n_map = maps.shape[0]
+    has_I = n_map != 2
     result = np.zeros((n_map, n_samp), dtype=np.float64)
     n_chunk = max(1, _CHUNK_ENTRIES // (4 * len(node_dirs)))
+    if n_map > 1:
+        pol = weights_P != 0
 
     for first in range(0, n_samp, n_chunk):
         last = min(first + n_chunk, n_samp)
@@ -124,10 +130,15 @@ def _beam_sum(quats, nside, maps, node_dirs, weights_I, weights_P):
         los = qa.rotate(q, _ZAXIS)
 
         pix, wts = _stencil(nside, rot_x, rot_y, los, node_dirs)
-        result[0, first:last] = np.einsum("jsn,jsn,n->s", wts, maps[0][pix], weights_I)
+        if has_I:
+            result[0, first:last] = np.einsum(
+                "jsn,jsn,n->s", wts, maps[0][pix], weights_I
+            )
         if n_map == 1:
             continue
 
+        pix = pix[:, :, pol]
+        wts = wts[:, :, pol]
         theta_pix, phi_pix = hp.pix2ang(nside, pix)
         cos_2d, sin_2d = _spin2_transport(
             np.cos(theta_pix),
@@ -139,13 +150,14 @@ def _beam_sum(quats, nside, maps, node_dirs, weights_I, weights_P):
         )
 
         # Q + iU of each pixel, multiplied by exp(2i delta).
-        q_pix = maps[1][pix]
-        u_pix = maps[2][pix]
-        result[1, first:last] = np.einsum(
-            "jsn,jsn,n->s", wts, q_pix * cos_2d - u_pix * sin_2d, weights_P
+        row = 1 if has_I else 0
+        q_pix = maps[row][pix]
+        u_pix = maps[row + 1][pix]
+        result[row, first:last] = np.einsum(
+            "jsn,jsn,n->s", wts, q_pix * cos_2d - u_pix * sin_2d, weights_P[pol]
         )
-        result[2, first:last] = np.einsum(
-            "jsn,jsn,n->s", wts, q_pix * sin_2d + u_pix * cos_2d, weights_P
+        result[row + 1, first:last] = np.einsum(
+            "jsn,jsn,n->s", wts, q_pix * sin_2d + u_pix * cos_2d, weights_P[pol]
         )
     return result
 
@@ -161,12 +173,11 @@ def real_space_convolve_numpy(
     intervals,
     nside,
     maps,
-    node_quats,
+    node_dirs,
     node_weights_I,
     node_weights_P,
     use_accel=False,
 ):
-    node_dirs = qa.rotate(node_quats, _ZAXIS)
     for idet in range(len(quat_index)):
         dquats = quats[quat_index[idet]]
         dweights = weights[weight_index[idet]].reshape((len(dquats), -1))

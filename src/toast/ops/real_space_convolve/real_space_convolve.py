@@ -7,6 +7,7 @@ import numpy as np
 from pshmem import MPIShared
 
 from ...accelerator import ImplementationType
+from ...instrument_coords import quat_to_xieta
 from ...observation import default_values as defaults
 from ...pixels_io_healpix import read_healpix
 from ...timing import function_timer
@@ -20,13 +21,20 @@ from .kernels import real_space_convolve
 class SimRealSpaceConvolve(Operator):
     """Operator convolving a HEALPix map with a beam in real space.
 
-    The beam is a set of nodes around the line of sight, each with a weight for I
-    and a weight shared by Q and U (see `RealSpaceBeam`).  The same beam is used
-    for every detector.  At each sample, the map is read at every node with
-    bilinear interpolation, Q and U are parallel transported to the line of sight,
-    and the weighted sums give the beam-convolved I, Q and U in the meridian basis
+    The beam is a set of nodes around the line of sight, with an intensity part
+    and a polarization part whose weight is shared by Q and U (see
+    `RealSpaceBeam`).  At each sample, the map is read at every node with bilinear
+    interpolation, Q and U are parallel transported to the line of sight, and the
+    weighted sums give the beam-convolved Stokes parameters in the meridian basis
     of the line of sight.  These are contracted with the Stokes weights and added
     to the detector data.
+
+    The beam is fixed to the focal plane (see `RealSpaceBeam`), so each detector
+    sees it rotated by its own polarization angle.
+
+    The Stokes mode selects the beam parts and map components used.  The "I" mode
+    takes a map of I or of I, Q, U; the "QU" mode a map of Q, U or of I, Q, U; and
+    the "IQU" mode a map of I, Q, U.
 
     Because a single weight acts on both Q and U, it commutes with the rotation of
     the polarization basis, so the contraction with the Stokes weights is exact for
@@ -47,13 +55,14 @@ class SimRealSpaceConvolve(Operator):
     file = Unicode(
         None,
         allow_none=True,
-        help="Path to the HEALPix FITS map, with I or I, Q, U columns",
+        help="Path to the HEALPix FITS map, with I; Q, U; or I, Q, U columns",
     )
 
     maps = List(
         None,
         allow_none=True,
-        help="The RING map components (I or I, Q, U).  If set, `file` must be None.",
+        help="The RING map components (I; Q, U; or I, Q, U).  If set, `file` must "
+        "be None.",
     )
 
     beam_file = Unicode(
@@ -86,7 +95,7 @@ class SimRealSpaceConvolve(Operator):
         self._shared = None
 
     def _load(self, data):
-        self._beam = RealSpaceBeam.load(self.beam_file)
+        self._beam = RealSpaceBeam.load(self.beam_file, mode=self.stokes_weights.mode)
         if self.file is None:
             self._maps = np.atleast_2d(np.array(self.maps, dtype=np.float64))
             return
@@ -121,18 +130,23 @@ class SimRealSpaceConvolve(Operator):
         if self._maps is None:
             self._load(data)
         beam = self._beam
-        maps = self._maps
+        mode = self.stokes_weights.mode
 
-        n_map = maps.shape[0]
-        nnz = len(self.stokes_weights.mode)
-        if n_map not in (1, 3) or n_map != nnz:
-            msg = f"The map has {n_map} components and the Stokes weights have "
-            msg += f"{nnz}, expected 1 and 1 (I) or 3 and 3 (IQU)"
+        n_map = self._maps.shape[0]
+        valid = {"I": (1, 3), "QU": (2, 3), "IQU": (3,)}[mode]
+        if n_map not in valid:
+            msg = f"The map has {n_map} components, but Stokes mode {mode} needs "
+            msg += " or ".join(str(n) for n in valid)
             raise RuntimeError(msg)
-        if n_map == 3 and beam.weights_P is None:
-            raise RuntimeError("An IQU map needs a beam with Q and U weights")
-        nside = hp.npix2nside(maps.shape[1])
-        weights_P = beam.weights_P if n_map == 3 else np.zeros(0)
+        nside = hp.npix2nside(self._maps.shape[1])
+
+        # The map components and beam nodes that the Stokes mode uses.  Q and U
+        # are the last two components of the map.
+        planes = {"I": slice(0, 1), "QU": slice(n_map - 2, n_map), "IQU": slice(0, 3)}
+        maps = self._maps[planes[mode]]
+        nodes = {"I": beam.nodes_I, "QU": beam.nodes_P, "IQU": slice(None)}[mode]
+        weights_I = np.zeros(0) if mode == "QU" else beam.weights_I[nodes]
+        weights_P = np.zeros(0) if mode == "I" else beam.weights_P[nodes]
 
         pointing = self.stokes_weights.detector_pointing
         view = self.stokes_weights.view
@@ -150,7 +164,12 @@ class SimRealSpaceConvolve(Operator):
             dets = ob.select_local_detectors(detectors, flagmask=self.det_mask)
             ob_data = data.select(obs_name=ob.name)
             intervals = ob.intervals[view].data
+            focalplane = ob.telescope.focalplane
             for det in dets:
+                # The beam is fixed to the focal plane, so each detector sees it
+                # rotated by its polarization angle.
+                _, _, gamma = quat_to_xieta(focalplane[det]["quat"])
+                node_dirs = beam.detector_dirs(gamma)[nodes]
                 # Expand the pointing one detector at a time to bound the memory.
                 self.stokes_weights.apply(ob_data, detectors=[det])
                 quats = ob.detdata[pointing.quats]
@@ -166,8 +185,8 @@ class SimRealSpaceConvolve(Operator):
                     intervals,
                     nside,
                     maps,
-                    beam.quats,
-                    beam.weights_I,
+                    node_dirs,
+                    weights_I,
                     weights_P,
                     impl=self.kernel_implementation,
                 )
