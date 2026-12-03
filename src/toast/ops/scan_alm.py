@@ -5,6 +5,7 @@
 import numpy as np
 import traitlets
 from astropy import units as u
+from astropy.stats import gaussian_fwhm_to_sigma as fwhm2sigma
 
 try:
     from ducc0 import totalconvolve
@@ -19,7 +20,9 @@ from .. import qarray as qa
 from ..observation import default_values as defaults
 from ..pixels import PixelData, PixelDistribution
 from ..timing import Timer, function_timer
-from ..traits import Bool, Instance, Int, List, Quantity, Unicode, Unit, trait_docs
+from ..traits import (
+    Bool, Dict, Instance, Int, List, Quantity, Unicode, Unit, trait_docs
+)
 from ..utils import Logger
 from .operator import Operator
 from .pipeline import Pipeline
@@ -56,6 +59,13 @@ class ScanAlm(Operator):
         help="Additional smoothing to apply to loaded sky",
     )
 
+    beamparams = Dict(
+        None,
+        allow_none=True,
+        help="Dictionary of beam parameters by focalplane key. "
+        "Supported keys are 'fwhm', 'ellipticity' and 'orientation'"
+    )
+
     det_data = Unicode(
         defaults.det_data,
         help="Observation detdata key for accumulating output.  Use ';' if different "
@@ -75,7 +85,7 @@ class ScanAlm(Operator):
         None,
         allow_none=True,
         help="Comma-separated list of keys to retrieve from the focalplane.  "
-        "Used to expand map file names.",
+        "Used to expand map file names and retrieve beam parameters.",
     )
 
     subtract = Bool(
@@ -182,13 +192,16 @@ class ScanAlm(Operator):
                 for det in dets:
                     key_seq = []
                     key_value = {}
+                    key_str = []
                     for ikey, key in enumerate(fp_keys):
                         if key not in focalplane.detector_data.keys():
                             msg = f"{key} is not in the focalplane during {ob.name}"
                             raise KeyError(msg)
                         key_seq.append(key)
-                        key_value[key] = str(focalplane[det][key])
-                    key_str = ":".join(key_seq)
+                        value = str(focalplane[det][key])
+                        key_value[key] = value
+                        key_str.append(f"{key}={value}")
+                    key_str = ":".join(key_str)
                     if key_str not in dets_sorted:
                         dets_sorted[key_str] = {"key_value": key_value, "obs": dict()}
                     if ob.uid not in dets_sorted[key_str]["obs"]:
@@ -233,57 +246,27 @@ class ScanAlm(Operator):
         return
 
     @function_timer
-    def _load_alm(self, data, file_name, focalplane_key_value=None):
-        """Load, broadcast and save sky a_lm in shared memory.
+    def _load_alm(self, file_name, key, values):
+        """Load and save sky a_lm"""
 
-        This operation is collective on the world communicator.  All process groups
-        must work with the same sky a_lm at the same time.
-
-        """
-
-        world_comm = data.comm.comm_world
-        world_rank = data.comm.world_rank
-
-        # for file_name in self.file_names:
-        dtype = complex  # totalconvolve requires dtype=complex
-        if self.focalplane_keys is not None:
-            # When self.focalplane_keys is set, each group may process
-            # different input maps. Therefore the alms can't be shared.
-            self.alm = hp.read_alm(
-                file_name.format(**focalplane_key_value), hdu=(1, 2, 3)
-            ).astype(dtype)
-            alm_shape = self.alm.shape
-            lmax = hp.Alm.getlmax(self.alm[0].size)
+        if values is None:
+            filename_alm = file_name
         else:
-            if world_rank == 0:
-                alm = hp.read_alm(file_name, hdu=(1, 2, 3)).astype(dtype)
-                alm_shape = alm.shape
-                lmax = hp.Alm.getlmax(alm[0].size)
-            else:
-                alm = None
-                alm_shape = None
-                lmax = None
+            filename_alm = file_name.format(**values)
 
-            if world_comm is not None:
-                alm_shape = world_comm.bcast(alm_shape)
-                lmax = world_comm.bcast(lmax)
+        if self.filename_alm == filename_alm:
+            # Already cached
+            return
 
-                self.alm = MPIShared(
-                    alm_shape,
-                    dtype,
-                    world_comm,
-                    comm_node=data.comm.comm_world_node,
-                    comm_node_rank=data.comm.comm_world_node_rank,
-                )
-                self.alm.set(alm)
-            else:
-                self.alm = alm
+        self.alm = hp.read_alm(filename_alm, hdu=(1, 2, 3)).astype(complex)
+        self.filename_alm = filename_alm
 
+        lmax = hp.Alm.getlmax(self.alm[0].size)
         if self.lmax is None:
             self.lmax = lmax
         elif lmax != self.lmax:
-            msg = f"lmax({file_name}) = {lmax} but "
-            msg += f"lmax({self.file_names[0]}) = {self.lmax}"
+            msg = f"lmax({filename_alm}) = {lmax} but "
+            msg += f"lmax({self.filenames_alm}) = {self.lmax}"
             raise RuntimeError(msg)
 
         return
@@ -298,17 +281,23 @@ class ScanAlm(Operator):
 
         self.detector_pointing.apply(ob_data, detectors=[det])
         det_quat = ob.detdata[self.detector_pointing.quats][det]
-        theta, phi, _ = qa.to_iso_angles(det_quat)
+        theta, phi, psi = qa.to_iso_angles(det_quat)
+
+        # Remove polarization angle from psi
+
+        fp = ob.telescope.focalplane
+        psi_pol = fp[det]["gamma"]
+        psi -= psi_pol.to_value(u.rad)
 
         # Get pointing weights
 
         self.stokes_weights.apply(ob_data, detectors=[det])
         weights = np.atleast_2d(ob.detdata[self.stokes_weights.weights][det]).T
 
-        return theta, phi, weights
+        return theta, phi, psi, weights
 
     @function_timer
-    def _scan_alms(self, interpolators, theta, phi, weights):
+    def _scan_alms(self, interpolators, theta, phi, psi, weights, psi_beam):
         """Scan one a_lm expansion into TOD"""
 
         signal = np.zeros(theta.size)
@@ -318,7 +307,7 @@ class ScanAlm(Operator):
                 continue
 
             if stokes == "I":
-                psi = np.zeros_like(theta)
+                psi = np.zeros_like(theta) + psi + psi_beam
                 interpolator = interpolators["I"]
             elif stokes == "Q":
                 psi = np.zeros_like(theta) + np.radians(90)
@@ -337,121 +326,120 @@ class ScanAlm(Operator):
         return signal
 
     @function_timer
-    def _cache_blm(self, data):
-        """Derive polarized and unpolarized beam expansions.
-
-        This operation is collective on the world communicator.  All process groups
-        must work with the same beam a_lm at the same time.
+    def _get_blm(self, key, values):
+        """Derive polarized and unpolarized beam expansions
 
         """
 
-        world_comm = data.comm.comm_world
-        world_rank = data.comm.world_rank
+        params = self.beamparams[key]
+        fwhm = params["fwhm"]
+        if "ellipticity" in params:
+            chi = params["ellipticity"]
+            # Derive effective, symmetric beam width
+            fwhm_pol = fwhm * (1 + 0.25 * chi)
+        else:
+            chi = None
+            fwhm_pol = fwhm
+        if "orientation" in params:
+            orientation = params["orientation"]
+        else:
+            orientation = None
 
-        if world_rank == 0:
+        if chi is None:
             # Get an mmax=0 symmetric temperature beam expansion
             blm_I = np.atleast_2d(
-                hp.blm_gauss(
-                    self.fwhm.to_value(u.rad),
-                    self.lmax,
-                    pol=False,
-                )
+                hp.blm_gauss(fwhm.to_value(u.rad), self.lmax, pol=False)
             )
-            blm_I_shape = blm_I.shape
-            # Get an mmax=2 symmetric IQU beam expansion
-            blm_P = hp.blm_gauss(self.fwhm.to_value(u.rad), self.lmax, pol=True)
-            blm_P[0] = 0  # Only scan polarization
-            blm_P *= np.sqrt(2)  # Seems to be required for E/B beam
-            blm_P_shape = blm_P.shape
+            psi_beam = 0
         else:
-            blm_I = None
-            blm_I_shape = None
-            blm_P = None
-            blm_P_shape = None
-
-        if world_comm is not None:
-            blm_I_shape = world_comm.bcast(blm_I_shape)
-            blm_P_shape = world_comm.bcast(blm_P_shape)
-
-        if world_comm is not None:
-            self._blm_I = MPIShared(
-                blm_I_shape,
-                complex,
-                world_comm,
-                comm_node=data.comm.comm_world_node,
-                comm_node_rank=data.comm.comm_world_node_rank,
+            # Get an mmax=4 elliptical beam expansion
+            # Asymmetric expansion is based on
+            # https://arxiv.org/abs/astro-ph/0107346
+            nalm = hp.Alm.getsize(lmax=self.lmax, mmax=4)
+            blm_I = np.zeros(nalm, dtype=complex)
+            ell, m = hp.Alm.getlm(self.lmax)
+            ell, m = ell[:nalm], m[:nalm]
+            N0 = np.sqrt((2 * ell + 1) / (4 * np.pi))
+            sigma = fwhm.to_value(u.rad) * fwhm2sigma
+            ellsigma2 = ell**2 * sigma**2  # shorthand
+            expo = N0 * np.exp(-0.5 * ellsigma2)  # shorthand
+            # Up to second order in chi
+            ind = m == 0
+            blm_I[ind] = expo[ind] * (
+                1 - chi**2 / 4 * ellsigma2[ind]
+                + chi**2 / 4 * (-ellsigma2[ind] + (3/16) * ellsigma2[ind]**2)
             )
-            self._blm_I.set(blm_I)
-            self._blm_P = MPIShared(
-                blm_P_shape,
-                complex,
-                world_comm,
-                comm_node=data.comm.comm_world_node,
-                comm_node_rank=data.comm.comm_world_node_rank,
+            ind = m == 2
+            blm_I[ind] = expo[ind] * chi / 8 * ellsigma2[ind] * (
+                1 + chi * (1 - 0.25 * ellsigma2[ind])
             )
-            self._blm_P.set(blm_P)
-        else:
-            self._blm_I = blm_I
-            self._blm_P = blm_P
+            ind = m == 4
+            blm_I[ind] = expo[ind] * chi**2 / 128 * ellsigma2[ind]
+            blm_I = np.atleast_2d(blm_I)
 
-        return
+            if orientation is None:
+                psi_beam = 0
+            else:
+                psi_beam = orientation.to_value(u.rad)
+
+        # Get an mmax=2 symmetric IQU beam expansion
+        blm_P = hp.blm_gauss(fwhm_pol.to_value(u.rad), self.lmax, pol=True)
+        blm_P[0] = 0  # Only scan polarization
+        blm_P *= np.sqrt(2)  # Seems to be required for E/B beam
+
+        return blm_I, blm_P, psi_beam
 
     @function_timer
-    def _cache_interpolators(self, data, focalplane_key_value=None):
+    def _cache_interpolators(self, data, key=None, values=None):
         """Set up the polarized and unpolarized interpolators"""
 
         separate = False  # Co-add T/E/B
         epsilon = 1e-5
 
+        blm_I, blm_P, psi_beam = None, None, None
+
         self.interpolators = []
         for file_name in self.file_names:
-            self._load_alm(data, file_name, focalplane_key_value)
+            self._load_alm(file_name, key, values)
 
-            if self._blm_I is None:
-                # Cache the constant beam a_lm globally
-                self._cache_blm(data)
+            if blm_I is None:
+                blm_I, blm_P, psi_beam = self._get_blm(key, values)
 
             interpolators = {}
             for stokes in "I", "QU":
                 if stokes == "I":
-                    kmax = 0  # Symmetric, unpolarized beam
-                    if (
-                        focalplane_key_value is None
-                        and data.comm.comm_world is not None
-                    ):
-                        alm_ref = np.atleast_2d(self.alm.data[0])
-                    else:
-                        alm_ref = np.atleast_2d(self.alm[0])
-                    if data.comm.comm_world is not None:
-                        blm = self._blm_I.data
-                    else:
-                        blm = self._blm_I
+                    # kmax = 0  # Symmetric, unpolarized beam
+                    alm = np.atleast_2d(self.alm[0])
+                    blm = blm_I
                 elif stokes == "QU":
-                    kmax = 2  # Symmetric, polarized beams
-                    if (
-                        focalplane_key_value is None
-                        and data.comm.comm_world is not None
-                    ):
-                        alm_ref = self.alm.data
-                    else:
-                        alm_ref = self.alm
-                    if data.comm.comm_world is not None:
-                        blm = self._blm_P.data
-                    else:
-                        blm = self._blm_P
+                    # kmax = 2  # Symmetric, polarized beams
+                    alm = self.alm
+                    blm = blm_P
                 else:
                     msg = f"Unsupported Stokes component: {stokes}"
                     raise RuntimeError(msg)
 
+                # Figure out the mmax. Why is this function not in healpy?
+                nblm = blm[0].size
+                nalm = 0
+                for mmax in range(self.lmax + 1):
+                    nalm += (self.lmax + 1 - mmax)
+                    if nalm == nblm:
+                        break
+                    if nalm > nblm:
+                        raise RuntimeError(f"Could not find mmax")
+                kmax = mmax
+
+                # Compute the interpolator for the beam/sky combination
+                # This can take a while
                 interpolators[stokes] = totalconvolve.Interpolator(
-                    alm_ref, blm, separate, self.lmax, kmax, epsilon
+                    alm, blm, separate, self.lmax, kmax, epsilon
                 )
             self.interpolators.append(interpolators)
 
-            del alm_ref
-            if focalplane_key_value is None and data.comm.comm_world is not None:
-                self.alm.close()
-            del self.alm
+            del alm
+
+        return psi_beam
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -472,12 +460,9 @@ class ScanAlm(Operator):
         self._parse_alm()
         self._parse_detdata_keys()
 
-        # lmax will be set by the first sky a_lm that is loaded.
+        # lmax and filename_alm will be set by the first sky a_lm that is loaded.
         self.lmax = None
-
-        # Mark beam a_lm as not yet loaded, so that it can be loaded after the
-        # first sky a_lm is loaded.  This way the lmax is known.
-        self._blm_I = None
+        self.filename_alm = None
 
         # Ensure that our output detector data exists.
         for ob in data.obs:
@@ -496,25 +481,34 @@ class ScanAlm(Operator):
         # by focalplane values.
         dets_sorted = self._get_sorted_dets(data, detectors=detectors)
 
+        # Construct a dummy dictionary of beam parameters if one was not provided
+        if self.beamparams is None or len(self.beamparams) == 0:
+            self.beamparams = {}
+            for key in dets_sorted:
+                self.beamparams[key] = {"fwhm" : self.fwhm}
+
         # Loop over unique focalplane key / value combinations.  All processes
         # Do this loop collectively, even if they have no observations or detectors
         # that match this combination.
         for key_val_str, props in dets_sorted.items():
-            self._cache_interpolators(data, focalplane_key_value=props["key_value"])
-
+            psi_beam = self._cache_interpolators(
+                data, key=key_val_str, values=props["key_value"]
+            )
             # Loop over all observations and local detectors, sampling each alm.
             for obs_uid, det_list in props["obs"].items():
                 ob_data = data.select(obs_uid=obs_uid)
                 the_obs = ob_data.obs[0]
                 for idet, det in enumerate(det_list):
-                    theta, phi, weights = self._get_pointing(ob_data, det)
+                    theta, phi, psi, weights = self._get_pointing(ob_data, det)
                     for ialm in range(len(self.file_names)):
                         if len(self.det_data_keys) == 1:
                             det_data_key = self.det_data_keys[0]
                         else:
                             det_data_key = self.det_data_keys[ialm]
                         interpolators = self.interpolators[ialm]
-                        sig = self._scan_alms(interpolators, theta, phi, weights)
+                        sig = self._scan_alms(
+                            interpolators, theta, phi, psi, weights, psi_beam
+                        )
                         if self.subtract:
                             the_obs.detdata[det_data_key][det] -= sig
                         else:
@@ -528,16 +522,8 @@ class ScanAlm(Operator):
 
         # Clean up
         del self.interpolators
-        if data.comm.comm_world is None:
-            del self._blm_I
-            del self._blm_P
-        else:
-            if self._blm_I is not None:
-                self._blm_I.close()
-            del self._blm_I
-            if self._blm_P is not None:
-                self._blm_P.close()
-            del self._blm_P
+        del self.alm
+        del self.filename_alm
 
     def _finalize(self, data, **kwargs):
         return

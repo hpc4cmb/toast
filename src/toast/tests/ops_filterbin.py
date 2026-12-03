@@ -39,17 +39,25 @@ class FilterBinTest(MPITestCase):
         self.outdir = create_outdir(self.comm, subdir=fixture_name)
         self.nside = 64
 
+    # Individual deproject_alm tests are commented out to save time but
+    # can be useful if the "all" case starts to fail
+
     # def test_deproject_alm_gain(self):
-    #     self._test_deproject_alm("gain", modes=["gain"], tol=2e-1)
+    #     self._test_deproject_alm("alm_gain", modes=["gain"], tol=2e-4)
 
-    def test_deproject_alm_pointing(self):
-        self._test_deproject_alm("pointing", modes=["pointing"], tol=2e-1)
+    # def test_deproject_alm_pointing(self):
+    #     self._test_deproject_alm("alm_pointing", modes=["pointing"], tol=1e-1)
 
-    def test_deproject_alm_width(self):
-        self._test_deproject_alm("width", modes=["width"], tol=2e-1)
+    # def test_deproject_alm_width(self):
+    #     self._test_deproject_alm("alm_width", modes=["width"], tol=2e-1)
 
-    # def test_deproject_alm_all(self):
-    #     self._test_deproject_alm("all", modes=["gain", "pointing", "width"], tol=5e-1)
+    # def test_deproject_alm_ellipticity(self):
+    #     self._test_deproject_alm("alm_ellipticity", modes=["ellipticity"], tol=5e-2)
+
+    def test_deproject_alm_all(self):
+        self._test_deproject_alm(
+            "alm_all", modes=["gain", "pointing", "width", "ellipticity"], tol=2e-1
+    )
 
     def _test_deproject_alm(self, test_name, modes, tol):
         # Create a fake data set for testing.  We use satellite data
@@ -119,28 +127,31 @@ class FilterBinTest(MPITestCase):
 
         # Scan TOD from alm
 
+        beamparams = {}
+        for ob in data.obs:
+            for idet, det in enumerate(sorted(ob.select_local_detectors())):
+                key = f"name={det}"
+                if key in beamparams:
+                    # Already added
+                    continue
+                beamparams[key] = {}
+                if "width" in modes:
+                    beamparams[key]["fwhm"] = fwhm * (1 + np.random.randn() * 0.1)
+                else:
+                    beamparams[key]["fwhm"] = fwhm
+                if "ellipticity" in modes:
+                    beamparams[key]["ellipticity"] = np.abs(np.random.randn() * 0.01)
+                    beamparams[key]["orientation"] = np.random.rand() * 2 * np.pi * u.rad
+
         ops.ScanAlm(
             file=fname_alm,
             detector_pointing=detpointing,
             stokes_weights=weights,
             fwhm=fwhm,
             det_data="signal",
+            beamparams=beamparams,
+            focalplane_keys="name",
         ).apply(data)
-
-        if "width" in modes:
-            # Make another copy with wider beams and mix the two versions
-            ops.ScanAlm(
-                file=fname_alm,
-                detector_pointing=detpointing,
-                stokes_weights=weights,
-                fwhm=fwhm * 1.1,
-                det_data="smooth signal",
-            ).apply(data)
-
-            for ob in data.obs:
-                for det in ob.select_local_detectors():
-                    if "B" in det:
-                        ob.detdata["signal"][det] = ob.detdata["smooth signal"][det]
 
         if "gain" in modes:
             # Add gain fluctuations
@@ -179,7 +190,8 @@ class FilterBinTest(MPITestCase):
             if mode == "width" or mode == "all":
                 deproject_modes.append("width")
             if mode == "ellipticity" or mode == "all":
-                deproject_modes.append("ellipticity")
+                deproject_modes.append("plus-ellipticity")
+                deproject_modes.append("cross-ellipticity")
 
         ops.FilterBin(
             name="filterbin",
@@ -205,25 +217,30 @@ class FilterBinTest(MPITestCase):
                 filtered = ob.detdata["signal"][det]
                 rms1 = np.std(orig)
                 rms2 = np.std(filtered)
-                print(f"{det} : {rms1} : {rms2} : {rms2 / rms1}")
+                # print(f"{det} : {rms1} : {rms2} : {rms2 / rms1}")
                 assert rms2 < tol * rms1
-                #import pdb
-                #import matplotlib.pyplot as plt
-                #pdb.set_trace()
 
         close_data(data)
 
+    # Individual deproject_map tests are commented out to save time but
+    # can be useful if the "all" case starts to fail
+
     # def test_deproject_map_gain(self):
-    #     self._test_deproject_map("gain", modes=["gain"], tol=2e-1)
+    #     self._test_deproject_map("map_gain", modes=["gain"], tol=1e-1)
 
     # def test_deproject_map_pointing(self):
-    #     self._test_deproject_map("pointing", modes=["pointing"], tol=2e-1)
+    #     self._test_deproject_map("map_pointing", modes=["pointing"], tol=1e-1)
 
     # def test_deproject_map_width(self):
-    #     self._test_deproject_map("width", modes=["width"], tol=2e-1)
+    #     self._test_deproject_map("map_width", modes=["width"], tol=2e-1)
 
-    # def test_deproject_map_all(self):
-    #     self._test_deproject_map("all", modes=["gain", "pointing", "width"], tol=5e-1)
+    # def test_deproject_map_ellipticity(self):
+    #     self._test_deproject_map("map_ellipticity", modes=["ellipticity"], tol=2e-1)
+
+    def test_deproject_map_all(self):
+        self._test_deproject_map(
+            "map_all", modes=["gain", "pointing", "width", "ellipticity"], tol=5e-1
+        )
 
     def _test_deproject_map(self, test_name, modes, tol):
         # Create a fake data set for testing.  We use satellite data
@@ -327,28 +344,31 @@ class FilterBinTest(MPITestCase):
 
         # Scan TOD from alm
 
+        beamparams = {}
+        for ob in data.obs:
+            for idet, det in enumerate(sorted(ob.select_local_detectors())):
+                key = f"name={det}"
+                if key in beamparams:
+                    # Already added
+                    continue
+                beamparams[key] = {}
+                if "width" in modes:
+                    beamparams[key]["fwhm"] = fwhm * (1 + np.random.randn() * 0.1)
+                else:
+                    beamparams[key]["fwhm"] = fwhm
+                if "ellipticity" in modes:
+                    beamparams[key]["ellipticity"] = np.abs(np.random.randn() * 0.01)
+                    beamparams[key]["orientation"] = np.random.rand() * 2 * np.pi * u.rad
+
         ops.ScanAlm(
             file=fname_alm,
             detector_pointing=detpointing,
             stokes_weights=weights,
             fwhm=fwhm,
             det_data="signal",
+            beamparams=beamparams,
+            focalplane_keys="name",
         ).apply(data)
-
-        if "width" in modes:
-            # Make another copy with wider beams and mix the two versions
-            ops.ScanAlm(
-                file=fname_alm,
-                detector_pointing=detpointing,
-                stokes_weights=weights,
-                fwhm=fwhm * 1.1,
-                det_data="smooth signal",
-            ).apply(data)
-
-            for ob in data.obs:
-                for det in ob.select_local_detectors():
-                    if "B" in det:
-                        ob.detdata["signal"][det] = ob.detdata["smooth signal"][det]
 
         if "gain" in modes:
             # Add gain fluctuations
@@ -377,6 +397,19 @@ class FilterBinTest(MPITestCase):
             stokes_weights=pairdiff_weights,
         )
 
+        deproject_modes = []
+        for mode in modes:
+            if mode == "gain" or mode == "all":
+                deproject_modes.append("gain")
+            if mode == "pointing" or mode == "all":
+                deproject_modes.append("x-position")
+                deproject_modes.append("y-position")
+            if mode == "width" or mode == "all":
+                deproject_modes.append("width")
+            if mode == "ellipticity" or mode == "all":
+                deproject_modes.append("plus-ellipticity")
+                deproject_modes.append("cross-ellipticity")
+
         ops.FilterBin(
             name="filterbin",
             binning=binner,
@@ -387,9 +420,7 @@ class FilterBinTest(MPITestCase):
             write_hits=True,
             deproject_map=fname_deproject,
             deproject_pattern="pairdiff_.*",
-            deproject_modes=[
-                "gain", "x-position", "y-position", "width", "ellipticity"
-            ],
+            deproject_modes=deproject_modes,
         ).apply(data)
 
         # Verify significant reduction in T->P leakage
@@ -403,12 +434,10 @@ class FilterBinTest(MPITestCase):
                 filtered = ob.detdata["signal"][det]
                 rms1 = np.std(orig)
                 rms2 = np.std(filtered)
-                print(f"{det} : {rms1} : {rms2} : {rms2 / rms1}")
+                # print(f"{det} : {rms1} : {rms2} : {rms2 / rms1}")
                 assert rms2 < tol * rms1
 
         close_data(data)
-
-    """
 
     def test_extend_turnaround(self):
         # Create a fake ground data set for testing
@@ -1411,4 +1440,3 @@ class FilterBinTest(MPITestCase):
             self.assertTrue(np.allclose(values1, values2))
 
         close_data(data)
-"""

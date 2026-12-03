@@ -65,11 +65,19 @@ from .pointing import BuildPixelDistribution
 yaml = YAML()
 
 
-def synthesis_extra_general(alm=None, spin=0, lmax=None, loc=None, epsilon=1e-8):
+def synthesis_extra_general(alm=None, spin=0, lmax=None, loc=None, epsilon=1e-8, deriv_order=0):
     """An extension of ducc0.synthesis_general that samples the provided
     a_lm expansion and its derivatives at provided locations
 
-    Derivatives against the longitude coordinate, phi, are divided by sin(theta) 
+    Arguments:
+        alm, spin, lmax, loc, epsilon : See ducc0.synthesis_general
+        deriv_order(int) : One of [0, 1, 2]
+
+    Returns:
+        values, dphi, dtheta, dphi2, dphidtheta, dtheta2 : synthesized
+            value of the a_alm expansion and its derivatives at `loc`.
+
+    Derivatives against the longitude coordinate, phi, are divided by sin(theta)
     """
 
     # ducc0 assumes that a_lm is always 2-dimensional
@@ -77,9 +85,6 @@ def synthesis_extra_general(alm=None, spin=0, lmax=None, loc=None, epsilon=1e-8)
 
     # We'll need the coordinates to evaluate the derivatives
     theta, phi = loc.T.copy()
-    sintheta = np.sin(theta)
-    sinthetainv = 1 / sintheta
-    sinthetainvsq = sinthetainv**2
 
     # Evaluate the expansion at (theta, phi)
     values = sht.synthesis_general(
@@ -96,83 +101,154 @@ def synthesis_extra_general(alm=None, spin=0, lmax=None, loc=None, epsilon=1e-8)
     # and Niels R. Walet's electronic version of the above at
     #     https://arxiv.org/abs/2609.06115
 
-    # ell and m at each location
-    ellvec, mvec = hp.Alm.getlm(lmax=lmax)
+    dtheta = None
+    dphi = None
+    dtheta2 = None
+    dphidtheta = None
+    dphi2 = None
 
-    # First order derivatives
-    #
-    # dT / dphi
-    dphi = sht.synthesis_general(
-        alm=1j * mvec * alm,
-        spin=spin,
-        lmax=lmax,
-        loc=loc,
-        epsilon=epsilon,
-    )
+    if deriv_order > 0:
+        # First order derivatives
 
-    # dT / dtheta
-    ellvec_dtheta, mvec_dtheta = hp.Alm.getlm(lmax=lmax + 1)
-    alm_dtheta = np.zeros(ellvec_dtheta.size, dtype=complex)
-    # Some useful shorthands
-    ell = ellvec_dtheta
-    m = mvec_dtheta
-    G = (ell - 1) * np.sqrt(
-        (ell**2 - m**2) / ((2 * ell - 1) * (2 * ell + 1))
-    )
-    H = -(ell + 2) * np.sqrt(
-        ((ell + 1)**2 - m**2) / ((2 * ell + 3) * (2 * ell + 1))
-    )
-    for ialm, (ell, m) in enumerate(zip(ellvec_dtheta, mvec_dtheta)):
-        if ell > 0:  # Monopole derivative is zero
-            iprev = hp.Alm.getidx(lmax, ell - 1, m)
-            alm_dtheta[ialm] += G[ialm] * alm[0, iprev]
-        if ell < lmax:
-            inext = hp.Alm.getidx(lmax, ell + 1, m)
-            alm_dtheta[ialm] += H[ialm] * alm[0, inext]
-    dtheta = sht.synthesis_general(
-        alm=np.atleast_2d(alm_dtheta),
-        spin=spin,
-        lmax=lmax + 1,
-        loc=loc,
-        epsilon=epsilon,
-    ) * sinthetainv
+        sintheta = np.sin(theta)
+        sinthetainv = 1 / sintheta
 
-    # Second order derivatives
-    #
-    # d2T / dphi2
-    dphi2 = sht.synthesis_general(
-        alm=-mvec**2 * alm,
-        spin=spin,
-        lmax=lmax,
-        loc=loc,
-        epsilon=epsilon,
-    )
+        # ell and m at each location
+        ellvec, mvec = hp.Alm.getlm(lmax=lmax)
 
-    # d2T / dtheta2 is a little bit more involved
-    term1 = sht.synthesis_general(
-        alm=-ellvec * (ellvec + 1) * alm,
-        spin=spin,
-        lmax=lmax,
-        loc=loc,
-        epsilon=epsilon,
-    )
-    term2 = -dphi2 * sinthetainvsq
-    term3 = -dtheta * np.cos(theta) * sinthetainv  # cot(theta)
-    dtheta2 = term1 + term2 + term3
+        # dT / dphi
+        dphi = sht.synthesis_general(
+            alm=1j * mvec * alm,
+            spin=spin,
+            lmax=lmax,
+            loc=loc,
+            epsilon=epsilon,
+        )
 
-    # d2T / dphidtheta
-    dphidtheta = sht.synthesis_general(
-        alm=np.atleast_2d(1j * mvec_dtheta * alm_dtheta),
-        spin=spin,
-        lmax=lmax + 1,
-        loc=loc,
-        epsilon=epsilon,
-    ) * sinthetainv
+        # dT / dtheta
+        ellvec_dtheta, mvec_dtheta = hp.Alm.getlm(lmax=lmax + 1)
+        alm_dtheta = np.zeros(ellvec_dtheta.size, dtype=complex)
+        # Some useful shorthands
+        ell = ellvec_dtheta
+        m = mvec_dtheta
+        def Gfunc(ell, m):
+            value = ell * np.sqrt(
+                ((ell + 1)**2 - m**2) / ((2 * ell + 1) * (2 * ell + 3))
+            )
+            value[ell < np.abs(m)] = 0
+            return value
+        def Hfunc(ell, m):
+            value = -(ell + 1) * np.sqrt(
+                (ell**2 - m**2) / ((2 * ell + 2) * (2 * ell - 1))
+            )
+            value[ell < np.abs(m)] = 0
+            return value
+        G = Gfunc(ell - 1, m)
+        G[ell < 2] = 0
+        H = Hfunc(ell + 1, m)
+        H[H > lmax - 1] = 0
+        for ialm, (ell, m) in enumerate(zip(ellvec_dtheta, mvec_dtheta)):
+            if ell > 0:
+                iprev = hp.Alm.getidx(lmax, ell - 1, m)
+                alm_dtheta[ialm] += G[ialm] * alm[0, iprev]
+            if ell < lmax:
+                inext = hp.Alm.getidx(lmax, ell + 1, m)
+                alm_dtheta[ialm] += H[ialm] * alm[0, inext]
+        alm_dtheta = np.atleast_2d(alm_dtheta)
+        dtheta = sht.synthesis_general(
+            alm=alm_dtheta,
+            spin=spin,
+            lmax=lmax + 1,
+            loc=loc,
+            epsilon=epsilon,
+        ).ravel() * sinthetainv
+
+    if deriv_order > 1:
+        # Second order derivatives
+
+        sinthetainvsq = sinthetainv**2
+
+        # d2T / dphidtheta
+        dphidtheta = sht.synthesis_general(
+            alm=1j * mvec_dtheta * alm_dtheta,
+            spin=spin,
+            lmax=lmax + 1,
+            loc=loc,
+            epsilon=epsilon,
+        ).ravel() * sinthetainv
+
+        # d2T / dphi2
+        dphi2 = sht.synthesis_general(
+            alm=-mvec**2 * alm,
+            spin=spin,
+            lmax=lmax,
+            loc=loc,
+            epsilon=epsilon,
+        ).ravel()
+
+        # d2T / dtheta2 is a little bit more involved
+        if True:
+            # This branch calls synthesis_general twice
+            ell = ellvec
+            m = mvec
+            term1 = sht.synthesis_general(
+                alm=-ell * (ell + 1) * alm,
+                spin=spin,
+                lmax=lmax,
+                loc=loc,
+                epsilon=epsilon,
+            ).ravel()
+            term2 = sht.synthesis_general(
+                alm=m**2 * alm,
+                spin=spin,
+                lmax=lmax,
+                loc=loc,
+                epsilon=epsilon,
+            ).ravel() * sinthetainvsq
+            term3 = -dtheta * np.cos(theta)
+            dtheta2 = term1 + term2 + term3
+        else:
+            # This branch only needs one call of synthesis general
+            ellvec_dtheta2, mvec_dtheta2 = hp.Alm.getlm(lmax=lmax + 2)
+            alm_dtheta2 = np.zeros(ellvec_dtheta2.size, dtype=complex)
+            # Some useful shorthands
+            ell = ellvec_dtheta2
+            m = mvec_dtheta2
+            G2 = Gfunc(ell - 2, m)
+            G1 = Gfunc(ell - 1, m)
+            G0 = Gfunc(ell, m)
+            H0 = Hfunc(ell, m)
+            H1 = Hfunc(ell + 1, m)
+            H2 = Hfunc(ell + 2, m)
+            G1[ell < 2] = 0
+            H1[ell > lmax] = 0
+            for ialm, (ell, m) in enumerate(zip(ellvec_dtheta2, mvec_dtheta2)):
+                if ell > 1:
+                    iprev2 = hp.Alm.getidx(lmax, ell - 2, m)
+                    alm_dtheta2[ialm] += alm[0, iprev2] * G2[ialm] * G1[ialm]
+                if ell < lmax + 1:
+                    icur = hp.Alm.getidx(lmax, ell, m)
+                    alm_dtheta2[ialm] += alm[0, icur] * H0[ialm] * G1[ialm]
+                    alm_dtheta2[ialm] += alm[0, icur] * G0[ialm] * H1[ialm]
+                if ell < lmax - 1:
+                    inext2 = hp.Alm.getidx(lmax, ell + 2, m)
+                    alm_dtheta2[ialm] += alm[0, inext2] * H2[ialm] * H1[ialm]
+            dtheta2 = sht.synthesis_general(
+                alm=np.atleast_2d(alm_dtheta2),
+                spin=spin,
+                lmax=lmax + 2,
+                loc=loc,
+                epsilon=epsilon,
+            ).ravel() * sinthetainvsq
 
     # Scale phi-derivatives to make them independent of theta
-    dphi *= sinthetainv
-    dphidtheta *= sinthetainv
-    dphi2 *= sinthetainvsq
+
+    if dphi is not None:
+        dphi *= sinthetainv
+    if dphidtheta is not None:
+        dphidtheta *= sinthetainv
+    if dphi2 is not None:
+        dphi2 *= sinthetainvsq
 
     return values, dphi, dtheta, dphi2, dphidtheta, dtheta2
 
@@ -1700,13 +1776,36 @@ class FilterBin(Operator):
         dptemplate_raw = AlignedF64.zeros(nsample)
         dptemplate = dptemplate_raw.array()
 
+        # Determine the order of derivatives needed
+
+        deriv_order = 0
+        if "x-position" in self.deproject_modes or "y-position" in self.deproject_modes:
+            deriv_order = 1
+        if (
+                "width" in self.deproject_modes
+                or "plus-ellipticity" in self.deproject_modes
+                or "cross-ellipticity" in self.deproject_modes
+        ):
+            deriv_order = 2
+
         values, dphi, dtheta, dphi2, dphidtheta, dtheta2 = synthesis_extra_general(
                     alm=self._deproject_alm.data,
                     spin=0,
                     lmax=self._deproject_lmax,
                     loc=loc,
                     epsilon=1e-8,
+                    deriv_order=deriv_order,
         )
+
+        # Cache the values of the trigonometric functions to avoid
+        # repeated evaluation
+        cospsi = np.cos(psi)
+        sinpsi = np.sin(psi)
+        cospsi2 = cospsi**2
+        sinpsi2 = sinpsi**2
+
+        cos2psi = np.cos(2 * psi)
+        sin2psi = np.sin(2 * psi)
 
         for itemplate, deproject_mode in enumerate(self.deproject_modes):
             if deproject_mode == "gain":
@@ -1715,22 +1814,23 @@ class FilterBin(Operator):
             elif deproject_mode == "x-position":
                 # Dx
                 name = "deproject_x_offset"
-                dptemplate[:] = np.cos(psi) * dtheta - np.sin(psi) * dphi
+                dptemplate[:] = cospsi * dtheta - sinpsi * dphi
             elif deproject_mode == "y-position":
                 # Dy
                 name = "deproject_y_offset"
-                dptemplate[:] = np.sin(psi) * dtheta + np.cos(psi) * dphi
+                dptemplate[:] = sinpsi * dtheta + cospsi * dphi
             elif deproject_mode == "width":
                 name = "deproject_diff_width"
                 # D2x + D2y (all sin/cos cancel)
-                dptemplate[:] = dphi2 + dtheta2
-            elif deproject_mode == "ellipticity":
-                name = "deproject_diff_ellipticity"
+                dptemplate[:] = dtheta2 + dphi2
+            elif deproject_mode == "plus-ellipticity":
+                name = "deproject_diff_plus_ellipticity"
+                # D2x - D2y
+                dptemplate[:] = cos2psi * (dtheta2 - dphi2) - 2 * sin2psi * dphidtheta
+            elif deproject_mode == "cross-ellipticity":
+                name = "deproject_diff_cross_ellipticity"
                 # DxDy
-                dptemplate[:] = \
-                    np.sin(psi) * np.cos(psi) * dtheta2 \
-                    + (np.cos(psi)**2 - np.sin(psi)**2) * dphidtheta \
-                    - np.sin(psi) * np.cos(psi) * dphi2
+                dptemplate[:] = sin2psi * (dtheta2 - dphi2) + 2 * cos2psi * dphidtheta
             else:
                 msg = f"Unknown deprojection mode: {deproject_mode}"
                 raise RuntimeError(msg)
@@ -1774,6 +1874,13 @@ class FilterBin(Operator):
         dptemplate_raw = AlignedF64.zeros(nsample)
         dptemplate = dptemplate_raw.array()
 
+        # Cache the values of the trigonometric functions to avoid
+        # repeated evaluation
+        cospsi = np.cos(psi)
+        sinpsi = np.sin(psi)
+        cos2psi = np.cos(2 * psi)
+        sin2psi = np.sin(2 * psi)
+
         for itemplate, deproject_mode in enumerate(self.deproject_modes):
             weights[:] = 0
             if deproject_mode == "gain":
@@ -1782,24 +1889,30 @@ class FilterBin(Operator):
             elif deproject_mode == "x-position":
                 # Dx
                 name = "deproject_x_offset"
-                weights[0, :, 1] = np.cos(psi)
-                weights[0, :, 2] = -np.sin(psi)
+                weights[0, :, 1] = cospsi
+                weights[0, :, 2] = -sinpsi
             elif deproject_mode == "y-position":
                 # Dy
                 name = "deproject_y_offset"
-                weights[0, :, 1] = np.sin(psi)
-                weights[0, :, 2] = np.cos(psi)
+                weights[0, :, 1] = sinpsi
+                weights[0, :, 2] = cospsi
             elif deproject_mode == "width":
                 name = "deproject_diff_width"
                 # D2x + D2y (all sin/cos cancel)
                 weights[0, :, 3] = 1
                 weights[0, :, 5] = 1
-            elif deproject_mode == "ellipticity":
-                name = "deproject_diff_ellipticity"
+            elif deproject_mode == "plus-ellipticity":
+                name = "deproject_diff_plus_ellipticity"
                 # DxDy
-                weights[0, :, 3] = np.sin(psi) * np.cos(psi)
-                weights[0, :, 4] = np.cos(psi)**2 - np.sin(psi)**2
-                weights[0, :, 5] = -np.sin(psi) * np.cos(psi)
+                weights[0, :, 3] = cos2psi
+                weights[0, :, 4] = -2 * sin2psi
+                weights[0, :, 5] = -cos2psi
+            elif deproject_mode == "cross-ellipticity":
+                name = "deproject_diff_cross_ellipticity"
+                # DxDy
+                weights[0, :, 3] = sin2psi
+                weights[0, :, 4] = 2 * cos2psi
+                weights[0, :, 5] = -sin2psi
             else:
                 msg = f"Unknown deprojection mode: {deproject_mode}"
                 raise RuntimeError(msg)
