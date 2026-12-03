@@ -521,17 +521,61 @@ class RealSpaceConvolveTest(MPITestCase):
                     result[0], expected[i], rtol=0, atol=1e-10 * np.std(maps)
                 )
 
+    def test_modes(self):
+        # The I and QU modes give the parts of the IQU signal, from a map with all
+        # three components or with only the components they use.  The I and P
+        # parts of the beam share a third of their nodes, so the IQU run skips the
+        # polarization work on the I-only nodes, and the data have a half-wave
+        # plate.
+        data = create_satellite_data(self.comm, obs_time=1 * u.minute)
+        maps = self.random_map(16, 10.0)
+        xi, eta = np.random.normal(scale=0.02, size=(2, 75))
+        beam = ops.RealSpaceBeam(
+            (xi[:50], eta[:50], np.random.uniform(size=50)),
+            (xi[25:], eta[25:], np.random.uniform(size=50)),
+        )
+        beam_file = self.write_beam("modes.fits", beam)
+        runs = [
+            ("iqu", "IQU", maps),
+            ("i", "I", maps),
+            ("i_map_i", "I", maps[:1]),
+            ("qu", "QU", maps),
+            ("qu_map_qu", "QU", maps[1:]),
+        ]
+        for key, mode, components in runs:
+            # Stokes weights of different modes need their own detector data.
+            _, weights = self.pointing(mode)
+            weights.weights = f"weights_{key}"
+            ops.SimRealSpaceConvolve(
+                maps=list(components),
+                beam_file=beam_file,
+                det_data=key,
+                stokes_weights=weights,
+            ).apply(data)
+        for ob in data.obs:
+            for det in ob.select_local_detectors(flagmask=defaults.det_mask_invalid):
+                tod = {key: ob.detdata[key][det] for key, _, _ in runs}
+                scale = np.std(tod["iqu"])
+                nt.assert_array_equal(tod["i_map_i"], tod["i"])
+                nt.assert_array_equal(tod["qu_map_qu"], tod["qu"])
+                nt.assert_allclose(
+                    tod["i"] + tod["qu"], tod["iqu"], rtol=0, atol=1e-12 * scale
+                )
+                self.assertGreater(np.std(tod["qu"]), 1e-2 * scale)
+        close_data(data)
+
     def test_compiled_numpy(self):
         # The compiled kernel matches the NumPy kernel on a beam with many nodes,
         # with a half-wave plate and a view that skips part of each observation.
+        # The I and P parts of the beam share a third of their nodes, so both
+        # kernels skip the polarization work on the I-only nodes.
         data = create_satellite_data(self.comm, obs_time=1 * u.minute)
         maps = self.random_map(32, 5.0)
         path = self.write_map("compiled.fits", maps)
-        n_node = 50
-        directions = np.random.normal(scale=0.02, size=(n_node, 3))
-        directions[:, 0] = 1.0
-        beam = beam_from_directions(
-            directions, np.random.uniform(size=n_node), np.random.uniform(size=n_node)
+        xi, eta = np.random.normal(scale=0.02, size=(2, 75))
+        beam = ops.RealSpaceBeam(
+            (xi[:50], eta[:50], np.random.uniform(size=50)),
+            (xi[25:], eta[25:], np.random.uniform(size=50)),
         )
         beam_file = self.write_beam("compiled.fits", beam)
         detpointing, weights = self.pointing("IQU")
