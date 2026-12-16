@@ -43,20 +43,20 @@ class FilterBinTest(MPITestCase):
     # can be useful if the "all" case starts to fail
 
     # def test_deproject_alm_gain(self):
-    #     self._test_deproject_alm("alm_gain", modes=["gain"], tol=2e-4)
+    #     self._test_deproject_alm("alm_gain", modes=["gain"], tol=1e-6)
 
     # def test_deproject_alm_pointing(self):
-    #     self._test_deproject_alm("alm_pointing", modes=["pointing"], tol=1e-1)
+    #     self._test_deproject_alm("alm_pointing", modes=["pointing"], tol=5e-3)
 
     # def test_deproject_alm_width(self):
-    #     self._test_deproject_alm("alm_width", modes=["width"], tol=2e-1)
+    #     self._test_deproject_alm("alm_width", modes=["width"], tol=5e-2)
 
     # def test_deproject_alm_ellipticity(self):
-    #     self._test_deproject_alm("alm_ellipticity", modes=["ellipticity"], tol=5e-2)
+    #     self._test_deproject_alm("alm_ellipticity", modes=["ellipticity"], tol=1e-1)
 
     def test_deproject_alm_all(self):
         self._test_deproject_alm(
-            "alm_all", modes=["gain", "pointing", "width", "ellipticity"], tol=2e-1
+            "alm_all", modes=["gain", "pointing", "width", "ellipticity"], tol=5e-2
     )
 
     def _test_deproject_alm(self, test_name, modes, tol):
@@ -71,6 +71,11 @@ class FilterBinTest(MPITestCase):
             flagged_obs=False,
             flagged_proc=True,
             pixel_per_process=4,
+            width=1.00 * u.degree,
+            obs_time=60 * u.minute,
+            prec_period=5.0 * u.minute,
+            spin_period=0.65 * u.minute,
+            sample_rate=1.0 * u.Hz,
         )
 
         nside = 512
@@ -94,25 +99,41 @@ class FilterBinTest(MPITestCase):
 
         # Create a sky map and a matching deprojection alm
 
-        ell = np.arange(lmax + 1, dtype=int)
-        cl = np.zeros(lmax + 1, dtype=float)
-        cl[1:] = ell[1:]**(-2.)  # Use a power-law spectrum as input
         fname_alm = os.path.join(self.outdir, f"input_alm.{test_name}.fits")
         fname_map = os.path.join(self.outdir, f"input_map.{test_name}.fits")
         fname_deproject = os.path.join(self.outdir, f"deproject_alm.{test_name}.fits")
         if data.comm.world_rank == 0:
-            alm = hp.synalm(cl, new=True)
+            if False:
+                # Smooth sky
+                ell = np.arange(lmax + 1, dtype=int)
+                cl = np.zeros(lmax + 1, dtype=float)
+                cl[1:] = ell[1:]**(-2.)  # Use a power-law spectrum as input
+                alm = hp.synalm(cl, new=True)
+            else:
+                # Sky with point sources at regular locations
+                nside_ps = nside * 2
+                npix = 12 * nside_ps**2
+                map_ps = np.zeros(npix)
+                lon, lat = np.meshgrid(
+                    np.arange(0, 360, 2),
+                    np.arange(-90, 90, 2),
+                )
+                pix = hp.ang2pix(nside_ps, lon.ravel(), lat.ravel(), lonlat=True)
+                map_ps[pix] = 1
+                alm = hp.map2alm(map_ps, lmax=lmax)
             # Write the unsmoothed alm with zero polarization
             hp.write_alm(fname_alm, [alm, alm * 0, alm * 0])
             # Now smooth the alm with average FWHM
             bl = hp.gauss_beam(fwhm.to_value(u.rad), lmax=lmax, pol=False)
-            blcut = bl > 1e-3
-            alm = hp.smoothalm(alm, beam_window=bl * blcut)
+            alm = hp.smoothalm(alm, beam_window=bl)
             hp.write_alm(fname_deproject, [alm, alm * 0, alm * 0])
+            # Make a map of the alm for reference
+            m = hp.alm2map(alm, nside)
+            hp.write_map(fname_map, m)
 
         if "pointing" in modes:
             # Perturb detector positions
-            sigma_pointing = 0.1 * fwhm.to_value(u.rad)
+            sigma_pointing = 0.01 * fwhm.to_value(u.rad)
             for ob in data.obs:
                 fp = ob.telescope.focalplane
                 for idet, det in enumerate(sorted(ob.select_local_detectors())):
@@ -136,7 +157,7 @@ class FilterBinTest(MPITestCase):
                     continue
                 beamparams[key] = {}
                 if "width" in modes:
-                    beamparams[key]["fwhm"] = fwhm * (1 + np.random.randn() * 0.1)
+                    beamparams[key]["fwhm"] = fwhm * (1 + np.random.randn() * 0.01)
                 else:
                     beamparams[key]["fwhm"] = fwhm
                 if "ellipticity" in modes:
@@ -194,7 +215,7 @@ class FilterBinTest(MPITestCase):
                 deproject_modes.append("cross-ellipticity")
 
         ops.FilterBin(
-            name="filterbin",
+            name="filterbin_deproject_alm",
             binning=binner,
             poly_filter_order=None,
             output_dir=self.outdir,
@@ -207,6 +228,45 @@ class FilterBinTest(MPITestCase):
         ).apply(data)
 
         # Verify significant reduction in T->P leakage
+
+        if data.comm.world_rank == 0:
+            import matplotlib.pyplot as plt
+            # Verify reduction in the filtered map RMS
+            fname_binned = os.path.join(self.outdir, "filterbin_deproject_alm_unfiltered_map.fits")
+            fname_filtered = os.path.join(self.outdir, "filterbin_deproject_alm_filtered_map.fits")
+            binned = hp.read_map(fname_binned, None)
+            filtered = hp.read_map(fname_filtered, None)
+            # Figure out the center of the observed region
+            nside = hp.get_nside(binned)
+            good = binned[0] != 0
+            bad = np.logical_not(good)
+            pix = np.arange(binned[0].size)[good]
+            lon, lat = hp.pix2ang(nside, pix, lonlat=True)
+            lon0 = np.median(lon)
+            lat0 = np.median(lat)
+            args = {"rot" : [lon0, lat0], "xsize" : 800, "reso" : 2}
+            nrow, ncol = 1, 3
+            rms1 = np.std(binned[1:, good])
+            rms2 = np.std(filtered[1:, good])
+            fig = plt.figure(figsize=[4 * ncol, 6 * nrow])
+            fig.suptitle(test_name)
+            binned[binned == 0] = hp.UNSEEN
+            filtered[filtered == 0] = hp.UNSEEN
+            hp.gnomview(binned[0], sub=[nrow, ncol, 1], title="Binned T", **args)
+            args["min"] = 0
+            args["max"] = 3 * rms1
+            pb = np.sqrt(binned[1]**2 + binned[2]**2)
+            pb[bad] = hp.UNSEEN
+            title = f"Binned P (RMS = {rms1:.2e})"
+            hp.gnomview(pb, sub=[nrow, ncol, 2], title=title, **args)
+            pf = np.sqrt(filtered[1]**2 + filtered[2]**2)
+            pf[bad] = hp.UNSEEN
+            title = f"Filtered P (RMS = {rms2:.2e}, {rms2/rms1*100:6.3f} %)"
+            hp.gnomview(pf, sub=[nrow, ncol, 3], title=title, **args)
+            fname_plot = os.path.join(self.outdir, f"{test_name}.png")
+            fig.savefig(fname_plot)
+            # print(f"Map RMS {rms1} : {rms2} : {rms2 / rms1}")
+            assert rms2 < tol * rms1
 
         for ob in data.obs:
             dets = ob.detdata.detectors
@@ -225,17 +285,17 @@ class FilterBinTest(MPITestCase):
     # Individual deproject_map tests are commented out to save time but
     # can be useful if the "all" case starts to fail
 
-    # def test_deproject_map_gain(self):
-    #     self._test_deproject_map("map_gain", modes=["gain"], tol=1e-1)
+    def test_deproject_map_gain(self):
+        self._test_deproject_map("map_gain", modes=["gain"], tol=2e-1)
 
-    # def test_deproject_map_pointing(self):
-    #     self._test_deproject_map("map_pointing", modes=["pointing"], tol=1e-1)
+    def test_deproject_map_pointing(self):
+        self._test_deproject_map("map_pointing", modes=["pointing"], tol=2e-1)
 
-    # def test_deproject_map_width(self):
-    #     self._test_deproject_map("map_width", modes=["width"], tol=2e-1)
+    def test_deproject_map_width(self):
+        self._test_deproject_map("map_width", modes=["width"], tol=2e-1)
 
-    # def test_deproject_map_ellipticity(self):
-    #     self._test_deproject_map("map_ellipticity", modes=["ellipticity"], tol=2e-1)
+    def test_deproject_map_ellipticity(self):
+        self._test_deproject_map("map_ellipticity", modes=["ellipticity"], tol=3e-1)
 
     def test_deproject_map_all(self):
         self._test_deproject_map(
@@ -254,6 +314,11 @@ class FilterBinTest(MPITestCase):
             flagged_obs=False,
             flagged_proc=True,
             pixel_per_process=4,
+            width=1.00 * u.degree,
+            obs_time=60 * u.minute,
+            prec_period=5.0 * u.minute,
+            spin_period=0.65 * u.minute,
+            sample_rate=1.0 * u.Hz,
         )
 
         nside = 512
@@ -277,19 +342,35 @@ class FilterBinTest(MPITestCase):
 
         # Create a sky map and a matching deprojection map
 
-        ell = np.arange(lmax + 1, dtype=int)
-        cl = np.zeros(lmax + 1, dtype=float)
-        cl[1:] = ell[1:]**(-2.)  # Use a power-law spectrum as input
         fname_alm = os.path.join(self.outdir, f"input_alm.{test_name}.fits")
         fname_map = os.path.join(self.outdir, f"input_map.{test_name}.fits")
         fname_deproject = os.path.join(self.outdir, f"deproject_map.{test_name}.fits")
         if data.comm.world_rank == 0:
-            alm = hp.synalm(cl, new=True)
+            ell = np.arange(lmax + 1, dtype=int)
+            if False:
+                # Smooth sky
+                cl = np.zeros(lmax + 1, dtype=float)
+                cl[1:] = ell[1:]**(-2.)  # Use a power-law spectrum as input
+                alm = hp.synalm(cl, new=True)
+            else:
+                # Sky with point sources at regular locations
+                nside_ps = nside * 2
+                npix = 12 * nside_ps**2
+                map_ps = np.zeros(npix)
+                lon, lat = np.meshgrid(
+                    # np.linspace(0, 360, 100),
+                    # np.linspace(-90, 90, 100),
+                    np.arange(0, 360, 2),
+                    np.arange(-90, 90, 2),
+                )
+                pix = hp.ang2pix(nside_ps, lon.ravel(), lat.ravel(), lonlat=True)
+                map_ps[pix] = 1
+                alm = hp.map2alm(map_ps, lmax=lmax)
             # Write the unsmoothed alm with zero polarization
             hp.write_alm(fname_alm, [alm, alm * 0, alm * 0])
             # Now smooth the alm with average FWHM and derive deprojection maps
             bl = hp.gauss_beam(fwhm.to_value(u.rad), lmax=lmax, pol=False)
-            blcut = bl > 1e-3
+            blcut = np.isfinite(bl)  # bl > 1e-3
             alm = hp.smoothalm(alm, beam_window=bl * blcut) # fwhm=fwhm.to_value(u.rad))
             m, dtheta, dphi = hp.alm2map_der1(alm, nside)
             alm_dtheta = hp.map2alm(dtheta, lmax=lmax)
@@ -329,7 +410,7 @@ class FilterBinTest(MPITestCase):
 
         if "pointing" in modes:
             # Perturb detector positions
-            sigma_pointing = 0.1 * fwhm.to_value(u.rad)
+            sigma_pointing = 0.01 * fwhm.to_value(u.rad)
             for ob in data.obs:
                 fp = ob.telescope.focalplane
                 for idet, det in enumerate(sorted(ob.select_local_detectors())):
@@ -353,7 +434,7 @@ class FilterBinTest(MPITestCase):
                     continue
                 beamparams[key] = {}
                 if "width" in modes:
-                    beamparams[key]["fwhm"] = fwhm * (1 + np.random.randn() * 0.1)
+                    beamparams[key]["fwhm"] = fwhm * (1 + np.random.randn() * 0.01)
                 else:
                     beamparams[key]["fwhm"] = fwhm
                 if "ellipticity" in modes:
@@ -411,7 +492,7 @@ class FilterBinTest(MPITestCase):
                 deproject_modes.append("cross-ellipticity")
 
         ops.FilterBin(
-            name="filterbin",
+            name="filterbin_deproject_map",
             binning=binner,
             poly_filter_order=None,
             output_dir=self.outdir,
@@ -425,6 +506,45 @@ class FilterBinTest(MPITestCase):
 
         # Verify significant reduction in T->P leakage
 
+        if data.comm.world_rank == 0:
+            import matplotlib.pyplot as plt
+            # Verify reduction in the filtered map RMS
+            fname_binned = os.path.join(self.outdir, "filterbin_deproject_map_unfiltered_map.fits")
+            fname_filtered = os.path.join(self.outdir, "filterbin_deproject_map_filtered_map.fits")
+            binned = hp.read_map(fname_binned, None)
+            filtered = hp.read_map(fname_filtered, None)
+            # Figure out the center of the observed region
+            nside = hp.get_nside(binned)
+            good = binned[0] != 0
+            bad = np.logical_not(good)
+            pix = np.arange(binned[0].size)[good]
+            lon, lat = hp.pix2ang(nside, pix, lonlat=True)
+            lon0 = np.median(lon)
+            lat0 = np.median(lat)
+            args = {"rot" : [lon0, lat0], "xsize" : 800, "reso" : 2}
+            nrow, ncol = 1, 3
+            rms1 = np.std(binned[1:, good])
+            rms2 = np.std(filtered[1:, good])
+            fig = plt.figure(figsize=[4 * ncol, 6 * nrow])
+            fig.suptitle(test_name)
+            binned[binned == 0] = hp.UNSEEN
+            filtered[filtered == 0] = hp.UNSEEN
+            hp.gnomview(binned[0], sub=[nrow, ncol, 1], title="Binned T", **args)
+            args["min"] = 0
+            args["max"] = 3 * rms1
+            pb = np.sqrt(binned[1]**2 + binned[2]**2)
+            pb[bad] = hp.UNSEEN
+            title = f"Binned P (RMS = {rms1:.2e})"
+            hp.gnomview(pb, sub=[nrow, ncol, 2], title=title, **args)
+            pf = np.sqrt(filtered[1]**2 + filtered[2]**2)
+            pf[bad] = hp.UNSEEN
+            title = f"Filtered P (RMS = {rms2:.2e}, {rms2/rms1*100:6.3f} %)"
+            hp.gnomview(pf, sub=[nrow, ncol, 3], title=title, **args)
+            fname_plot = os.path.join(self.outdir, f"{test_name}.png")
+            fig.savefig(fname_plot)
+            print(f"Map RMS {rms1} : {rms2} : {rms2 / rms1}")
+            assert rms2 < tol * rms1
+
         for ob in data.obs:
             dets = ob.detdata.detectors
             for det in dets:
@@ -434,7 +554,7 @@ class FilterBinTest(MPITestCase):
                 filtered = ob.detdata["signal"][det]
                 rms1 = np.std(orig)
                 rms2 = np.std(filtered)
-                # print(f"{det} : {rms1} : {rms2} : {rms2 / rms1}")
+                print(f"{det} : {rms1} : {rms2} : {rms2 / rms1}")
                 assert rms2 < tol * rms1
 
         close_data(data)

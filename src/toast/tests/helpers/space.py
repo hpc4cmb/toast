@@ -134,6 +134,8 @@ def create_satellite_data(
     flagged_proc=True,
     freqs=None,
     fwhm=10.0 * u.arcmin,
+    prec_period=5 * u.minute,
+    spin_period=0.5 * u.minute,
 ):
     """Create a data object with a simple satellite sim.
 
@@ -180,8 +182,8 @@ def create_satellite_data(
         observation_time=obs_time,
         gap_time=gap_time,
         num_observations=(toastcomm.ngroups * obs_per_group),
-        prec_period=5 * u.minute,
-        spin_period=0.5 * u.minute,
+        prec_period=prec_period,
+        spin_period=spin_period,
     )
 
     # Scan fast enough to cover some sky in a short amount of time.  Reduce the
