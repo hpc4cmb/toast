@@ -58,8 +58,13 @@ class PairDifference(Operator):
 
     det_data = Unicode(
         defaults.det_data,
-        help="Observation detdata key apply filtering to.  Use ';' if multiple "
+        help="Observation detdata key apply differencing to.  Use ';' if multiple "
         "signal flavors should be differenced.",
+    )
+
+    det_data_no_diff = Unicode(
+        None,
+        help="Observation detdata keys that should be copied, not differenced.",
     )
 
     det_mask = Int(
@@ -287,6 +292,7 @@ class PairDifference(Operator):
 
             self._pairdiff_flags(temp_ob, pairdiff_ob, local_pairs)
             self._pairdiff_signal(data, temp_ob, pairdiff_ob, local_pairs)
+            self._nodiff_signal(data, temp_ob, pairdiff_ob, local_pairs)
             self._pairdiff_noise(temp_ob, pairdiff_ob, local_pairs)
 
             self._pairdiff_intervals(temp_ob, pairdiff_ob)
@@ -470,6 +476,34 @@ class PairDifference(Operator):
                     else:
                         msg = "Unknown pairdiff prefix: {prefix}"
                         raise RuntimeError(msg)
+                    pairdiff_obs.detdata[flavor][pairdiff_det] = signal
+
+        return
+
+    @function_timer
+    def _nodiff_signal(self, data, obs, pairdiff_obs, detector_pairs):
+        """Copy over signal TOD that is not differenced"""
+
+        if self.det_data_no_diff is None:
+            return
+
+        local_pairdiff_dets = pairdiff_obs.detdata.detectors
+        for det_data in self.det_data_no_diff.split(";"):
+            exists_data = pairdiff_obs.detdata.ensure(
+                det_data,
+                detectors=local_pairdiff_dets,
+                dtype=np.float64,
+                create_units=obs.detdata[det_data].units,
+            )
+
+        for det_pair, (det1, det2) in detector_pairs.items():
+            for flavor in self.det_data.split(";"):
+                signal1 = obs.detdata[flavor][det1]
+                signal2 = obs.detdata[flavor][det2]
+                # No diff data is always summed
+                signal = 0.5 * (signal1 + signal2)
+                for prefix in self.prefixes:
+                    pairdiff_det = f"{prefix}_{det_pair}"
                     pairdiff_obs.detdata[flavor][pairdiff_det] = signal
 
         return
