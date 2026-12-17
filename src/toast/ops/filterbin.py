@@ -5,6 +5,7 @@
 import os
 import pickle
 import re
+import warnings
 from glob import glob
 from time import time
 
@@ -558,6 +559,11 @@ class FilterBin(Operator):
         defaults.det_data, help="Observation detdata key for the timestream data"
     )
 
+    dipole = Unicode(
+        None,
+        help="Additional gain template to coadd with map or alm-based gain template",
+    )
+
     det_mask = Int(
         defaults.det_mask_nonscience,
         help="Bit mask value for per-detector flagging",
@@ -603,7 +609,7 @@ class FilterBin(Operator):
         None,
         allow_none=True,
         help="Healpix map containing the deprojection templates: "
-        "intensity map and its derivatives",
+        "intensity map and its derivatives. See `deproject_pattern`",
     )
 
     deproject_alm = Unicode(
@@ -611,6 +617,14 @@ class FilterBin(Operator):
         allow_none=True,
         help="Healpix alm expansion of the temperature sky. It will be used to "
         "sample the sky signal and its derivatives in deprojection. "
+        "See `deproject_pattern`",
+    )
+
+    bandpass_alm = Unicode(
+        None,
+        allow_none=True,
+        help="Healpix alm expansion of the temperature sky frequency derivative."
+        "It will be used to deproject bandpass mismatch. See `deproject_pattern`",
     )
 
     filter_config_file = Unicode(
@@ -619,10 +633,17 @@ class FilterBin(Operator):
         help="YAML file containing a dictionary of filter configurations per observation.",
     )
 
-    valid_deproject_modes = ["gain", "x-position", "y-position", "width", "ellipticity"]
+    valid_deproject_modes = [
+        "gain",
+        "x-position",
+        "y-position",
+        "width",
+        "plus-ellipticity",
+        "cross-ellipticity",
+    ]
 
     deproject_modes = List(
-        ["gain", "x-position", "y-position", "width", "ellipticity"],
+        valid_deproject_modes,
         help=f"Differential beam modes to deproject. One or more of "
         f"{valid_deproject_modes}",
     )
@@ -1065,9 +1086,14 @@ class FilterBin(Operator):
             "FilterBin: Loaded deprojection map in", comm=self.comm, timer=timer
         )
 
-        self._load_deprojection_alm(data)
+        self._load_alm(data, "deproject")
         log.debug_rank(
             "FilterBin: Loaded deprojection a_lm in", comm=self.comm, timer=timer
+        )
+
+        self._load_alm(data, "bandpass")
+        log.debug_rank(
+            "FilterBin: Loaded bandpass a_lm in", comm=self.comm, timer=timer
         )
 
         self._bin_map(data, detectors, filtered=False, extra_header=extra_header)
@@ -1135,6 +1161,10 @@ class FilterBin(Operator):
                     )
 
                 signal = obs.detdata[self.det_data][det]
+                if self.dipole is None:
+                    dipole = None
+                else:
+                    dipole = obs.detdata[self.dipole][det]
                 if self.det_flags is None:
                     flags = np.isnan(signal)
                 else:
@@ -1153,7 +1183,9 @@ class FilterBin(Operator):
 
                 deproject = (
                     (
-                        self.deproject_map is not None or self.deproject_alm is not None
+                        self.deproject_map is not None
+                        or self.deproject_alm is not None
+                        or self.bandpass_alm is not None
                     ) and self._deproject_pattern.match(det) is not None
                 )
 
@@ -1187,7 +1219,7 @@ class FilterBin(Operator):
                         self._deproject_pattern.match(det) is not None
                 ):
                     self._add_deprojection_templates_from_map(
-                        data, obs, det, pixels, det_templates
+                        data, obs, det, pixels, det_templates, dipole
                     )
                     # Must re-evaluate the template covariance
                     det_templates.reset()
@@ -1197,6 +1229,16 @@ class FilterBin(Operator):
                         self._deproject_pattern.match(det) is not None
                 ):
                     self._add_deprojection_templates_from_alm(
+                        data, obs, det, det_templates, dipole
+                    )
+                    # Must re-evaluate the template covariance
+                    det_templates.reset()
+
+                if (
+                        self.bandpass_alm is not None and
+                        self._deproject_pattern.match(det) is not None
+                ):
+                    self._add_bandpass_templates_from_alm(
                         data, obs, det, det_templates
                     )
                     # Must re-evaluate the template covariance
@@ -1746,7 +1788,9 @@ class FilterBin(Operator):
             raise RuntimeError(f"focalplane does not include {det}")
         props = focalplane[det]
         # Find the correct polarization angle key
-        if "psi_pol" in props.colnames:
+        if "gamma" in props.colnames:
+            psi_pol = props["gamma"].to_value(u.radian)
+        elif "psi_pol" in props.colnames:
             psi_pol = props["psi_pol"].to_value(u.radian)
         elif "pol_angle" in props.colnames:
             warnings.warn(
@@ -1758,11 +1802,39 @@ class FilterBin(Operator):
         return psi_pol
 
     @function_timer
-    def _add_deprojection_templates_from_alm(self, data, obs, det, templates):
+    def _add_bandpass_templates_from_alm(self, data, obs, det, templates):
+        # Adds a bandpass mismatch (deprojection) filter.
+
+        quats = obs.detdata[self.binning.stokes_weights.detector_pointing.quats][det]
+        theta, phi, psi = qa.to_iso_angles(quats)
+        phi = phi % (2 * np.pi)  # ducc expects theta in [0, 2pi]
+        # Put detector position in a single array for ducc
+        loc = np.vstack([theta, phi]).T.copy()
+
+        nsample = obs.n_local_samples
+        dptemplate_raw = AlignedF64.zeros(nsample)
+        dptemplate = dptemplate_raw.array()
+
+        values = sht.synthesis_general(
+            alm=self._bandpass_alm.data,
+            spin=0,
+            lmax=self._bandpass_lmax,
+            loc=loc,
+            epsilon=1e-8,
+        )
+
+        dptemplate[:] = values
+        templates.append("bandpass_mismatch", [dptemplate.copy()])
+
+        return
+
+    @function_timer
+    def _add_deprojection_templates_from_alm(self, data, obs, det, templates, dipole):
         # See Appendix C in arXiv:1502.00608v2 for BICEP deprojection formulation
 
         quats = obs.detdata[self.binning.stokes_weights.detector_pointing.quats][det]
         theta, phi, psi = qa.to_iso_angles(quats)
+        phi = phi % (2 * np.pi)  # ducc expects theta in [0, 2pi]
         # Put detector position in a single array for ducc
         loc = np.vstack([theta, phi]).T.copy()
         # We'll need the position angle to rotate the sky derivatives
@@ -1836,10 +1908,21 @@ class FilterBin(Operator):
                 raise RuntimeError(msg)
 
             templates.append(name, [dptemplate.copy()])
+
+        if dipole is not None:
+            # Add a separate gain mismatch template. Technically this
+            # should be added with the `deproject_gain` template but
+            # it is interesting to see if we find a different mismatch
+            # amplitude for the largest angular scales
+            dptemplate[:] = dipole
+            templates.append("deproject_dipole", [dptemplate.copy()])
+
         return
 
     @function_timer
-    def _add_deprojection_templates_from_map(self, data, obs, det, pixels, templates):
+    def _add_deprojection_templates_from_map(
+            self, data, obs, det, pixels, templates, dipole
+    ):
         # See Appendix C in arXiv:1502.00608v2 for BICEP deprojection formulation
         deproject_map = data[self.deproject_map_name]
         map_dist = deproject_map.distribution
@@ -1935,7 +2018,17 @@ class FilterBin(Operator):
                 do_scale,
                 use_accel,
             )
+
             templates.append(name, [dptemplate.copy()])
+
+        if dipole is not None:
+            # Add a separate gain mismatch template. Technically this
+            # should be added with the `deproject_gain` template but
+            # it is interesting to see if we find a different mismatch
+            # amplitude for the largest angular scales
+            dptemplate[:] = dipole
+            templates.append("deproject_dipole", [dptemplate.copy()])
+
         return
 
     @function_timer
@@ -2668,17 +2761,18 @@ class FilterBin(Operator):
                     del data[key]
 
     @function_timer
-    def _load_deprojection_alm(self, data):
-        if self.deproject_alm is None:
+    def _load_alm(self, data, name):
+        fname_alm = getattr(self, name + "_alm")
+        if fname_alm is None:
             return None
         if not ducc_available:
-            raise RuntimeError("Deprojection a_lm provided but ducc0 is not available")
+            raise RuntimeError(f"{name} a_lm provided but ducc0 is not available")
         if data.comm.world_rank == 0:
-            alm, mmax = hp.read_alm(self.deproject_alm, return_mmax=True)
+            alm, mmax = hp.read_alm(fname_alm, return_mmax=True)
             lmax = hp.Alm.getlmax(alm.size, mmax=mmax)
             if lmax != mmax:
                 msg = f"Deprojection currently requires lmax = mmax, but in"
-                msg += f"{self.deproject_alm} lmax = {lmax} and mmax = {mmax}"
+                msg += f"{fname_alm} lmax = {lmax} and mmax = {mmax}"
                 raise RuntimeError(msg)
             alm = np.atleast_2d(alm)
             alm_shape = alm.shape
@@ -2688,20 +2782,24 @@ class FilterBin(Operator):
             lmax = None
 
         world_comm = data.comm.comm_world
+        lmax_trait = f"_{name}_lmax"
+        alm_trait = f"_{name}_alm"
         if world_comm is not None:
+            lmax = world_comm.bcast(lmax)
+            setattr(self, lmax_trait, lmax)
             alm_shape = world_comm.bcast(alm_shape)
-            self._deproject_lmax = world_comm.bcast(lmax)
-            self._deproject_alm = MPIShared(
+            shared_alm = MPIShared(
                 alm_shape,
                 complex,
                 world_comm,
                 comm_node=data.comm.comm_world_node,
                 comm_node_rank=data.comm.comm_world_node_rank,
             )
-            self._deproject_alm.set(alm)
+            shared_alm.set(alm)
+            setattr(self, alm_trait, shared_alm)
         else:
-            self._deproject_alm = alm
-            self._deproject_lmax = lmax
+            setattr(self, lmax_trait, lmax)
+            setattr(self, alm_trait, alm)
 
         self._deproject_pattern = re.compile(self.deproject_pattern)
         return
